@@ -13,6 +13,7 @@
 #include <map>
 #include <mutex>
 #include <functional>
+#include <utility>
 
 #include <fmt/format.h>
 #include <memepp/convert/std/wstring.hpp>
@@ -205,6 +206,10 @@ private:
         dbfile_status_t dbfile_status_;
         memepp::string old_filepath_;
         memepp::string new_filepath_;
+        // Deferred copies requested while the handle was open. Kept here as
+        // well so they can still run if the sequence is gone before the handle
+        // is closed. Each entry is (source, destination).
+        std::vector<std::pair<memepp::string, memepp::string>> copy_to_list_;
     };
 
     struct __node_info 
@@ -904,10 +909,46 @@ inline mgpp::err sqlite3_sequence::copy_all_to_path(const memepp::string& _path)
 
             if (node_info->has_hdl_ref__st())
             {
-                // TO_DO
-                
+                // The file cannot be copied while a caller still holds a
+                // handle to this node. Mark the node busy so new handle
+                // requests fail fast, release the sequence's own handle
+                // reference so the handle closes as soon as the caller lets
+                // go, and let on_close_hdl copy the file and reset the status.
                 node_info->hdl_status_ = hdl_status_t::busy;
-                
+
+                auto dst_filepath = fmt::format("{}/{}", dst_index_path, node_name);
+                auto dst_path = memepp::string{
+                    dst_filepath.c_str(), static_cast<mmint_t>(dst_filepath.size()) };
+                bool already_requested = false;
+                for (const auto& copy_to : node_info->copy_to_list_)
+                {
+                    if (std::get<1>(copy_to) == dst_path)
+                    {
+                        already_requested = true;
+                        break;
+                    }
+                }
+                if (!already_requested)
+                {
+                    node_info->copy_to_list_.emplace_back(mgu_timestamp_get(), dst_path);
+
+                    // Also keep the request on the handles themselves so it is
+                    // still honoured when the sequence is destroyed before the
+                    // handle is closed.
+                    auto attach_copy = [&](const sqlite3_hdl_sptr& _hdl)
+                    {
+                        if (!_hdl)
+                            return;
+                        auto hdl_data = std::static_pointer_cast<__hdl_onclose_data>(_hdl->userdata());
+                        if (!hdl_data)
+                            return;
+                        std::lock_guard<std::mutex> data_lock(hdl_data->mtx_);
+                        hdl_data->copy_to_list_.emplace_back(node_filepath, dst_path);
+                    };
+                    attach_copy(node_info->s_rw_hdl_);
+                    attach_copy(node_info->s_ro_hdl_);
+                }
+
                 sqlite3_hdl_sptr ro_hdl;
                 sqlite3_hdl_sptr rw_hdl;
                 ro_hdl.swap(node_info->s_ro_hdl_);
@@ -2042,13 +2083,26 @@ inline void sqlite3_sequence::on_close_hdl(const std::shared_ptr<void>& _userdat
         dbfile_status_t db_status;
         memepp::string old_filepath;
         memepp::string new_filepath;
+        std::vector<std::pair<memepp::string, memepp::string>> copy_to_list;
         {
             std::lock_guard<std::mutex> data_lock(data->mtx_);
             db_status = data->dbfile_status_;
             old_filepath = data->old_filepath_;
             new_filepath = data->new_filepath_;
+            copy_to_list.swap(data->copy_to_list_);
         }
-        
+
+        // Honour deferred copies before any pending remove/move touches the
+        // source file.
+        for (auto& copy_to : copy_to_list)
+        {
+            std::error_code copy_ec;
+            copy_sqlite_file(
+                mm_to<memepp::native_string>(copy_to.first),
+                mm_to<memepp::native_string>(copy_to.second),
+                copy_ec);
+        }
+
         if (db_status == dbfile_status_t::wait_for_remove) {
             remove_sqlite_file(mm_to<memepp::native_string>(old_filepath), ec);
         }
@@ -2125,14 +2179,8 @@ inline void sqlite3_sequence::on_close_hdl(const std::shared_ptr<void>& _userdat
                 continue;
             }
 
-            auto now_ts = mgu_timestamp_get();
             for (auto& copy_to : copy_to_list)
             {
-                if (now_ts - std::get<0>(copy_to) > 30 * 1000)
-                {
-                    continue;
-                }
-                
                 copy_sqlite_file(
                     old_filepath,
                     mm_to<memepp::native_string>(std::get<1>(copy_to)),
@@ -2159,20 +2207,16 @@ inline void sqlite3_sequence::on_close_hdl(const std::shared_ptr<void>& _userdat
         node_info->s_rw_hdl_.reset();
     }
     bool db_remove = (node_info->db_file_status__st() == dbfile_status_t::wait_for_remove);
-    auto copy_to_list = node_info->copy_to_list_;
+    std::vector<std::tuple<mgu_timestamp_t, memepp::string>> copy_to_list;
+    if (!has_hdl)
+        copy_to_list.swap(node_info->copy_to_list_);
     node_locker.unlock();
 
     // copy operation
     if (!has_hdl && copy_to_list.size())
     {
-        auto now_ts = mgu_timestamp_get();
         for (auto& copy_to : copy_to_list)
         {
-            if (now_ts - std::get<0>(copy_to) > 30 * 1000)
-            {
-                continue;
-            }
-            
             copy_sqlite_file(
                 mm_to<memepp::native_string>(old_filepath),
                 mm_to<memepp::native_string>(std::get<1>(copy_to)),

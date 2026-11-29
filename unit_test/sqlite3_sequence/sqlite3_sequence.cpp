@@ -1072,3 +1072,100 @@ TEST_CASE("sqlite3_sequence - 17: try_checkpoint_idle_files functionality", "[sq
                 ghc::filesystem::remove_all(mm_to<memepp::native_string>(dir_path));
             }
         }
+
+// ---------------------------------------------------------------------------
+// R07: copy_all_to_path must not leave a node permanently busy. A copy
+// requested while a handle is open is deferred to the handle close; the node
+// becomes usable again after the copy. The deferred copy must also survive the
+// sequence being destroyed before the handle is closed.
+// ---------------------------------------------------------------------------
+TEST_CASE("sqlite3_sequence - R07: deferred copy on handle close", "[sqlite3_sequence][R07]")
+{
+    printf("sqlite3_sequence - R07: deferred copy on handle close\n");
+
+    mmbkpp::strg::sqlite3_sequence::global_init();
+
+    const auto src_dir = mmupp::fs::relative_with_program_path("test_db_r07_src");
+    const auto dst_dir = mmupp::fs::relative_with_program_path("test_db_r07_dst");
+    const auto src_native = mm_to<memepp::native_string>(src_dir);
+    const auto dst_native = mm_to<memepp::native_string>(dst_dir);
+
+    auto reset_dirs = [&]()
+    {
+        ghc::filesystem::remove_all(src_native);
+        ghc::filesystem::remove_all(dst_native);
+        ghc::filesystem::create_directories(src_native);
+        ghc::filesystem::create_directories(dst_native);
+    };
+    reset_dirs();
+
+    auto create_table = [](const mmbkpp::strg::sqlite3_hdl_sptr& _hdl,
+                           const memepp::string& _table_name,
+                           mmbkpp::strg::sqlite3_sequence::index_id_t,
+                           mmbkpp::strg::sqlite3_sequence::node_id_t)
+    {
+        auto cmd = fmt::format(
+            "CREATE TABLE IF NOT EXISTS {} (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL)",
+            _table_name);
+        auto e = _hdl->do_write(cmd.data());
+        REQUIRE(e.code() == 0);
+    };
+
+    auto copied_file = [&]()
+    {
+        return ghc::filesystem::path(dst_native)
+            / "0000000000000000"
+            / "node.0000000000000000.db";
+    };
+
+    SECTION("copy waits for the handle close and the node recovers")
+    {
+        auto seq = std::make_shared<mmbkpp::strg::sqlite3_sequence>();
+        seq->set_dir_path(src_dir);
+        seq->set_open_after_create_table_cb(create_table);
+
+        {
+            auto rw = seq->get_rw_hdl(0, 0);
+            REQUIRE(rw.has_value());
+
+            auto e = seq->copy_all_to_path(dst_dir);
+            REQUIRE(e.ok());
+            REQUIRE_FALSE(ghc::filesystem::exists(copied_file()));
+
+            auto again = seq->get_rw_hdl(0, 0);
+            REQUIRE(again.has_error());
+            REQUIRE(again.error().code() == MGEC__BUSY);
+        }
+
+        REQUIRE(ghc::filesystem::is_regular_file(copied_file()));
+
+        auto reopened = seq->get_rw_hdl(0, 0);
+        REQUIRE(reopened.has_value());
+    }
+
+    SECTION("copy still runs when the sequence dies before the handle")
+    {
+        mmbkpp::strg::sqlite3_hdl_sptr held;
+        {
+            auto seq = std::make_shared<mmbkpp::strg::sqlite3_sequence>();
+            seq->set_dir_path(src_dir);
+            seq->set_open_after_create_table_cb(create_table);
+
+            {
+                auto rw = seq->get_rw_hdl(0, 0);
+                REQUIRE(rw.has_value());
+                held = rw.value();
+            }
+
+            auto e = seq->copy_all_to_path(dst_dir);
+            REQUIRE(e.ok());
+            REQUIRE_FALSE(ghc::filesystem::exists(copied_file()));
+        }
+
+        held.reset();
+        REQUIRE(ghc::filesystem::is_regular_file(copied_file()));
+    }
+
+    ghc::filesystem::remove_all(src_native);
+    ghc::filesystem::remove_all(dst_native);
+}
