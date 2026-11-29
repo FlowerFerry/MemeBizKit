@@ -46,12 +46,33 @@ def _escape(s):
 
 
 def _unescape(s):
-    """Undo the escaping of a PO string."""
-    s = s.replace("\\n", "\n")
-    s = s.replace("\\t", "\t")
-    s = s.replace('\\"', '"')
-    s = s.replace("\\\\", "\\")
-    return s
+    """Undo the escaping of a PO string (single pass)."""
+    out = []
+    i = 0
+    n = len(s)
+    while i < n:
+        ch = s[i]
+        if ch == "\\" and i + 1 < n:
+            nxt = s[i + 1]
+            if nxt == "\\":
+                out.append("\\")
+                i += 2
+                continue
+            if nxt == "n":
+                out.append("\n")
+                i += 2
+                continue
+            if nxt == "t":
+                out.append("\t")
+                i += 2
+                continue
+            if nxt == '"':
+                out.append('"')
+                i += 2
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
 
 
 def _format_string(s, indent=0):
@@ -105,7 +126,7 @@ def _parse_string_at(lines, start, keyword_len):
 
 def read_po(path):
     """Read a PO file and return the list of PoEntry."""
-    with open(path, "r", encoding="utf-8") as f:
+    with open(path, "r", encoding="utf-8-sig") as f:
         lines = f.readlines()
 
     entries = []
