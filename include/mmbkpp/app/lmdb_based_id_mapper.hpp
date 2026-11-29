@@ -74,7 +74,7 @@ private:
 
 template <typename _NumTy>
 inline lmdb_based_id_mapper<_NumTy>::lmdb_based_id_mapper():
-    dir_path_(mmbkpp::paths::relative_with_program_path("id_mapps")),
+    dir_path_(mmupp::fs::relative_with_program_path("id_mapps")),
     subdir_("id_mapp"),
     db_mapsize_(10485760),
     self_incr_index_(std::numeric_limits<typename std::make_unsigned<num_t>::type>::max())
@@ -111,7 +111,7 @@ template <typename _NumTy>
 inline std::tuple<memepp::string, mgpp::err> lmdb_based_id_mapper<_NumTy>::get_id(const num_t& _id) const
 {
     auto [env, err] = __get_numstr_env();
-    if (MEGO_SYMBOL__UNLIKELY(err)) {
+    if (MEGO_SYMBOL__UNLIKELY(!!err)) {
         return std::make_tuple(memepp::string{}, err);
     }
 
@@ -132,7 +132,7 @@ inline std::tuple<memepp::string, mgpp::err> lmdb_based_id_mapper<_NumTy>::get_i
             }
             return mgpp::err::make_ok();
         });
-    if (MEGO_SYMBOL__UNLIKELY(err)) {
+    if (MEGO_SYMBOL__UNLIKELY(!!err)) {
         return std::make_tuple(memepp::string{}, err);
     }
 
@@ -144,8 +144,8 @@ inline std::tuple<typename lmdb_based_id_mapper<_NumTy>::num_t, mgpp::err>
     lmdb_based_id_mapper<_NumTy>::get_id(const memepp::buffer_view& _id) const
 {
     auto [env, err] = __get_strnum_env();
-    if (MEGO_SYMBOL__UNLIKELY(err)) {
-        return std::make_tuple(num_t{ -1 }, err);
+    if (MEGO_SYMBOL__UNLIKELY(!!err)) {
+        return std::make_tuple(num_t(-1), err);
     }
 
     ::MDB_val key = { size_t(_id.size()), (void*)_id.data()};
@@ -161,6 +161,14 @@ inline std::tuple<typename lmdb_based_id_mapper<_NumTy>::num_t, mgpp::err>
             }
             return mgpp::err::make_ok();
         });
+    if (MEGO_SYMBOL__UNLIKELY(!!err)) {
+        return std::make_tuple(num_t(-1), err);
+    }
+
+    if (val.mv_size < sizeof(num_t)) {
+        return std::make_tuple(num_t(-1), mgpp::err{ MGEC__ERR, 
+            "invalid lmdb value size for lmdb_based_id_mapper" });
+    }
 
     num_t num_id = 0;
     for (size_t i = 0; i < sizeof(num_id); ++i) {
@@ -174,12 +182,12 @@ template <typename _NumTy>
 inline mgpp::err lmdb_based_id_mapper<_NumTy>::insert_id(const memepp::buffer_view& _str_id, const num_t& _num_id)
 {
     auto [strnum_env, strnum_err] = __get_strnum_env();
-    if (MEGO_SYMBOL__UNLIKELY(strnum_err)) {
+    if (MEGO_SYMBOL__UNLIKELY(!!strnum_err)) {
         return strnum_err;
     }
 
     auto [numstr_env, numstr_err] = __get_numstr_env();
-    if (MEGO_SYMBOL__UNLIKELY(numstr_err)) {
+    if (MEGO_SYMBOL__UNLIKELY(!!numstr_err)) {
         return numstr_err;
     }
 
@@ -216,7 +224,7 @@ inline mgpp::err lmdb_based_id_mapper<_NumTy>::insert_id(const memepp::buffer_vi
             ::mdb_txn_abort(strnum_txn);
         }
     });
-    if (MEGO_SYMBOL__UNLIKELY(err)) {
+    if (MEGO_SYMBOL__UNLIKELY(!!err)) {
         return err;
     }
 
@@ -245,7 +253,7 @@ inline mgpp::err lmdb_based_id_mapper<_NumTy>::insert_id(const memepp::buffer_vi
             ::mdb_txn_abort(numstr_txn);
         }
     });
-    if (MEGO_SYMBOL__UNLIKELY(err)) {
+    if (MEGO_SYMBOL__UNLIKELY(!!err)) {
         return err;
     }
 
@@ -288,14 +296,14 @@ inline std::tuple<typename lmdb_based_id_mapper<_NumTy>::num_t, mgpp::err>
     mgpp::err err = mgpp::err::make_ok();
     auto [strnum_env, strnum_err] = __get_strnum_env();
     err = strnum_err;
-    if (MEGO_SYMBOL__UNLIKELY(err)) {
-        return std::make_tuple(num_t{ -1 }, err);
+    if (MEGO_SYMBOL__UNLIKELY(!!err)) {
+        return std::make_tuple(num_t(-1), err);
     }
 
     auto [numstr_env, numstr_err] = __get_numstr_env();
     err = numstr_err;
-    if (MEGO_SYMBOL__UNLIKELY(err)) {
-        return std::make_tuple(num_t{ -1 }, err);
+    if (MEGO_SYMBOL__UNLIKELY(!!err)) {
+        return std::make_tuple(num_t(-1), err);
     }
 
     num_t num_id = -1;
@@ -320,33 +328,39 @@ inline std::tuple<typename lmdb_based_id_mapper<_NumTy>::num_t, mgpp::err>
             }
             else {
                 const char* name = "__INTERVAL__.SELF_INCR_INDEX";
-                num_t data = SIZE_MAX;
                 ::MDB_val key = { strlen(name), (void*)name };
                 ::MDB_val val = { 0, nullptr };
 
-                if(self_incr_index_ == std::numeric_limits<typename std::make_unsigned<num_t>::type>::max())
+                if (self_incr_index_ == num_t(-1))
                 {
-
+                    num_t stored = 0;
                     ec = ::mdb_get(_txn, _dbi, &key, &val);
-                    if (MEGO_SYMBOL__UNLIKELY(ec != 0)) {
+                    if (ec == 0) {
+                        if (val.mv_size == sizeof(stored)) {
+                            for (size_t i = 0; i < sizeof(stored); ++i)
+                                stored |= (num_t)((uint8_t*)val.mv_data)[i] << (i * 8);
+                        }
+                    }
+                    else if (ec != MDB_NOTFOUND) {
                         return mgpp::err{ MGEC__ERR, 
                             "failed to get lmdb value for lmdb_based_id_mapper" };
                     }
-
-                    if (val.mv_size == sizeof(data)) {
-                        for (size_t i = 0; i < sizeof(data); ++i)
-                            data |= (size_t)((uint8_t*)val.mv_data)[i] << (i * 8);
-                    }
-                    self_incr_index_ = data;
+                    self_incr_index_ = stored;
                 }
 
-                (++self_incr_index_ / std::numeric_limits<num_t>::max() == 0) ? num_id = self_incr_index_ : num_id = 0;
+                if (self_incr_index_ == num_t(-1)) {
+                    return mgpp::err{ MGEC__ERR, 
+                        "lmdb_based_id_mapper self increment index exhausted" };
+                }
 
-                uint8_t data_buf[sizeof(data)] = { 0 };
-                for (size_t i = 0; i < sizeof(data); ++i)
-                    data_buf[i] = (data >> (i * 8)) & 0xff;
-                key = { strlen(name), (void*)name };
-                val = { sizeof(data), data_buf };
+                num_t next_index = num_t(self_incr_index_ + 1);
+                self_incr_index_ = next_index;
+                num_id = next_index;
+
+                uint8_t data_buf[sizeof(num_id)] = { 0 };
+                for (size_t i = 0; i < sizeof(num_id); ++i)
+                    data_buf[i] = (num_id >> (i * 8)) & 0xff;
+                val = { sizeof(num_id), data_buf };
 
                 ec = ::mdb_put(_txn, _dbi, &key, &val, 0);
                 if (MEGO_SYMBOL__UNLIKELY(ec != 0)) {
@@ -382,8 +396,8 @@ inline std::tuple<typename lmdb_based_id_mapper<_NumTy>::num_t, mgpp::err>
             ::mdb_txn_abort(strnum_txn);
         }
     });
-    if (MEGO_SYMBOL__UNLIKELY(err)) {
-        return std::make_tuple(num_t{ -1 }, err);
+    if (MEGO_SYMBOL__UNLIKELY(!!err)) {
+        return std::make_tuple(num_t(-1), err);
     }
 
     ::MDB_val numstr_key = { sizeof(num_id), strnum_buf };
@@ -411,13 +425,13 @@ inline std::tuple<typename lmdb_based_id_mapper<_NumTy>::num_t, mgpp::err>
         if (numstr_txn != nullptr)
             ::mdb_txn_abort(numstr_txn);
         });
-    if (MEGO_SYMBOL__UNLIKELY(err)) {
-        return std::make_tuple(num_t{ -1 }, err);
+    if (MEGO_SYMBOL__UNLIKELY(!!err)) {
+        return std::make_tuple(num_t(-1), err);
     }
 
     ec = ::mdb_txn_commit(strnum_txn);
     if (MEGO_SYMBOL__UNLIKELY(ec != 0)) {
-        return std::make_tuple(num_t{ -1 }, mgpp::err{ MGEC__ERR, 
+        return std::make_tuple(num_t(-1), mgpp::err{ MGEC__ERR, 
             "failed to commit lmdb txn for lmdb_based_id_mapper" });
     }
     
@@ -438,7 +452,7 @@ inline std::tuple<typename lmdb_based_id_mapper<_NumTy>::num_t, mgpp::err>
                 return mgpp::err::make_ok();
             });
 
-        return std::make_tuple(num_t{ -1 }, mgpp::err{ MGEC__ERR, 
+        return std::make_tuple(num_t(-1), mgpp::err{ MGEC__ERR, 
             "failed to commit lmdb txn for lmdb_based_id_mapper" });
     }
 
@@ -453,13 +467,13 @@ inline mgpp::err lmdb_based_id_mapper<_NumTy>::remove_id(const memepp::buffer_vi
     mgpp::err err = mgpp::err::make_ok();
     auto [strnum_env, strnum_err] = __get_strnum_env();
     err = strnum_err;
-    if (MEGO_SYMBOL__UNLIKELY(err)) {
+    if (MEGO_SYMBOL__UNLIKELY(!!err)) {
         return err;
     }
 
     auto [numstr_env, numstr_err] = __get_numstr_env();
     err = numstr_err;
-    if (MEGO_SYMBOL__UNLIKELY(err)) {
+    if (MEGO_SYMBOL__UNLIKELY(!!err)) {
         return err;
     }
 
@@ -492,7 +506,7 @@ inline mgpp::err lmdb_based_id_mapper<_NumTy>::remove_id(const memepp::buffer_vi
         if (strnum_txn != nullptr)
             ::mdb_txn_abort(strnum_txn);
         });
-    if (MEGO_SYMBOL__UNLIKELY(err)) {
+    if (MEGO_SYMBOL__UNLIKELY(!!err)) {
         return err;
     }
 
@@ -520,7 +534,7 @@ inline mgpp::err lmdb_based_id_mapper<_NumTy>::remove_id(const memepp::buffer_vi
         if (numstr_txn != nullptr)
             ::mdb_txn_abort(numstr_txn);
         });
-    if (MEGO_SYMBOL__UNLIKELY(err)) {
+    if (MEGO_SYMBOL__UNLIKELY(!!err)) {
         return err;
     }
 
@@ -559,7 +573,7 @@ template <typename _NumTy>
 inline mgpp::err lmdb_based_id_mapper<_NumTy>::remove_id(const memepp::buffer_view& _str_id)
 {
     auto [num, err] = get_id(_str_id);
-    if (MEGO_SYMBOL__UNLIKELY(err)) {
+    if (MEGO_SYMBOL__UNLIKELY(!!err)) {
         return err;
     }
     return remove_id(_str_id, num);
@@ -569,7 +583,7 @@ template <typename _NumTy>
 inline mgpp::err lmdb_based_id_mapper<_NumTy>::remove_id(const num_t& _num_id)
 {
     auto [str, err] = get_id(_num_id);
-    if (MEGO_SYMBOL__UNLIKELY(err)) {
+    if (MEGO_SYMBOL__UNLIKELY(!!err)) {
         return err;
     }
     return remove_id(str, _num_id);
@@ -582,7 +596,7 @@ inline std::tuple<lmdb_env_ptr, mgpp::err> lmdb_based_id_mapper<_NumTy>::__get_s
     if (!strnum_env_) {
         locker.unlock();
         auto err = __open_envs();
-        if (MEGO_SYMBOL__UNLIKELY(err)) {
+        if (MEGO_SYMBOL__UNLIKELY(!!err)) {
             return std::make_tuple(nullptr, err);
         }
         locker.lock();
@@ -597,7 +611,7 @@ inline std::tuple<lmdb_env_ptr, mgpp::err> lmdb_based_id_mapper<_NumTy>::__get_n
     if (!numstr_env_) {
         locker.unlock();
         auto err = __open_envs();
-        if (MEGO_SYMBOL__UNLIKELY(err)) {
+        if (MEGO_SYMBOL__UNLIKELY(!!err)) {
             return std::make_tuple(nullptr, err);
         }
         locker.lock();
@@ -620,6 +634,10 @@ inline mgpp::err lmdb_based_id_mapper<_NumTy>::__open_envs() const
 
     std::error_code errc;
     ghc::filesystem::create_directories(mm_to<std::string>(dir_path_), errc);
+    if (!errc)
+        ghc::filesystem::create_directories(mm_to<std::string>(strnum_db_path), errc);
+    if (!errc)
+        ghc::filesystem::create_directories(mm_to<std::string>(numstr_db_path), errc);
     if (errc) {
         return mgpp::err{ mgec__from_posix_err(int(errc.value())), 
             "failed to create directory for lmdb_based_id_mapper" };

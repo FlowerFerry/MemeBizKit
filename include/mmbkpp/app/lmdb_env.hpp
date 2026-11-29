@@ -75,7 +75,7 @@ namespace mmbkpp::app {
             [&] { ::mdb_dbi_close(_obj, dbi); });
 
         auto e = _fn(_obj, txn, dbi);
-        if (MEGO_SYMBOL__UNLIKELY(e)) {
+        if (MEGO_SYMBOL__UNLIKELY(!!e)) {
             return e;
         }
 
@@ -88,7 +88,7 @@ namespace mmbkpp::app {
         ::MDB_txn* txn = nullptr;
         ::MDB_dbi  dbi = 0;
         auto e = do_write_begin(txn, dbi, _fn);
-        if (MEGO_SYMBOL__UNLIKELY(e)) {
+        if (MEGO_SYMBOL__UNLIKELY(!!e)) {
             return e;
         }
         
@@ -125,7 +125,7 @@ namespace mmbkpp::app {
             [&]() { ::mdb_dbi_close(_obj, dbi); });
 
         auto e = _fn(_obj, txn, dbi);
-        if (MEGO_SYMBOL__UNLIKELY(e)) {
+        if (MEGO_SYMBOL__UNLIKELY(!!e)) {
             return e;
         }
 

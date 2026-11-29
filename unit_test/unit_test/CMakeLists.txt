@@ -30,6 +30,9 @@ set(MMBK_MEMEUTILS_TAG   "develop"                 CACHE STRING "")
 set(MMBK_SQLITE3_URL     "https://www.sqlite.org/2024/sqlite-amalgamation-3460100.zip" CACHE STRING "")
 set(MMBK_SQLITE3_SHA256  "77823cb110929c2bcb0f5d48e4833b5c59a8a6e40cdea3936b99e199dbbe5784" CACHE STRING "")
 
+set(MMBK_LMDB_REPO       "LMDB/lmdb"                CACHE STRING "")
+set(MMBK_LMDB_TAG        "LMDB_0.9.36"              CACHE STRING "")
+
 set(FETCHCONTENT_TIMEOUT 120)
 set(FETCHCONTENT_QUIET   FALSE)
 
@@ -230,6 +233,34 @@ if(MSVC)
 endif()
 
 # ---------------------------------------------------------------------------
+# liblmdb (C sources; app/lmdb_*.hpp include <liblmdb/lmdb.h>)
+# ---------------------------------------------------------------------------
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/deps/lmdb)
+    set(liblmdb_SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/deps/lmdb)
+else()
+    FetchContent_Declare(
+        lmdb
+        GIT_REPOSITORY https://${MMBK_GIT_HOST}/${MMBK_LMDB_REPO}
+        GIT_TAG        ${MMBK_LMDB_TAG}
+        GIT_PROGRESS   TRUE
+    )
+    FetchContent_GetProperties(lmdb)
+    if(NOT lmdb_POPULATED)
+        FetchContent_Populate(lmdb)
+    endif()
+    set(liblmdb_SOURCE_DIR ${lmdb_SOURCE_DIR})
+endif()
+
+add_library(lmdb_amalg STATIC
+    ${liblmdb_SOURCE_DIR}/libraries/liblmdb/mdb.c
+    ${liblmdb_SOURCE_DIR}/libraries/liblmdb/midl.c
+)
+target_include_directories(lmdb_amalg PUBLIC ${liblmdb_SOURCE_DIR}/libraries)
+if(MSVC)
+    target_compile_options(lmdb_amalg PRIVATE /W0)
+endif()
+
+# ---------------------------------------------------------------------------
 # Main test executable
 # ---------------------------------------------------------------------------
 set(SRC_FILES
@@ -241,6 +272,7 @@ set(SRC_FILES
     test_text_file_monitor.cpp
     test_stream_package_preproc.cpp
     test_i18n_catalog.cpp
+    test_p2_modules.cpp
 )
 
 add_executable(${PROJECT_NAME} ${SRC_FILES})
@@ -271,6 +303,7 @@ target_link_libraries(${PROJECT_NAME} PRIVATE
     ${MEMESTRING_PROJECT_NAME}
     uvw_impl
     sqlite3_amalg
+    lmdb_amalg
 )
 
 # Catch2 uses __android_log_write on Android; liblog must be linked explicitly

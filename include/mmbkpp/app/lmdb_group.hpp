@@ -4,6 +4,7 @@
 
 #include <memepp/string.hpp>
 #include <memepp/buffer_view.hpp>
+#include <memepp/hash/std/hash.hpp>
 #include <megopp/util/scope_cleanup.h>
 #include <mmutilspp/fs/program_path.hpp>
 #include "lmdb_env.hpp"
@@ -14,6 +15,7 @@
 #include <mutex>
 #include <tuple>
 #include <unordered_map>
+#include <map>
 #include <memory>
 
 namespace mmbkpp::app {
