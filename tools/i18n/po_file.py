@@ -14,10 +14,10 @@ from datetime import datetime
 class PoEntry:
     """One PO entry."""
     __slots__ = ("ctx", "msgid", "msgid_plural", "msgstr", "msgstr_plural",
-                 "comment", "locations")
+                 "comment", "locations", "flags")
 
     def __init__(self, ctx="", msgid="", msgid_plural=None, msgstr="",
-                 msgstr_plural=None, comment="", locations=None):
+                 msgstr_plural=None, comment="", locations=None, flags=None):
         self.ctx = ctx
         self.msgid = msgid
         self.msgid_plural = msgid_plural
@@ -25,6 +25,7 @@ class PoEntry:
         self.msgstr_plural = msgstr_plural or {}  # {0: "...", 1: "..."}
         self.comment = comment
         self.locations = locations or []  # [(file, line)]
+        self.flags = list(flags or [])  # e.g. ["fuzzy", "c-format"]
 
     @property
     def is_plural(self):
@@ -122,6 +123,7 @@ def read_po(path):
         # Collect the comment block that precedes the entry.
         comment_lines = []
         locations = []
+        flags = []
         while i < n and lines[i].strip().startswith("#"):
             cline = lines[i].strip()
             if cline.startswith("#:"):
@@ -137,6 +139,12 @@ def read_po(path):
                                 pass
             elif cline.startswith("#."):
                 comment_lines.append(cline[2:].strip())
+            elif cline.startswith("#,"):
+                # Flags comment (#, fuzzy, c-format, ...).
+                for flag in cline[2:].split(","):
+                    flag = flag.strip()
+                    if flag and flag not in flags:
+                        flags.append(flag)
             i += 1
 
         comment = "\n".join(comment_lines)
@@ -187,7 +195,8 @@ def read_po(path):
                 msgstr=msgstr,
                 msgstr_plural=msgstr_plural,
                 comment=comment,
-                locations=locations
+                locations=locations,
+                flags=flags
             ))
 
     return entries
@@ -228,6 +237,10 @@ def write_po(path, entries, source_lang="en", target_lang="", project=""):
             if e.comment:
                 for cline in e.comment.split("\n"):
                     f.write(f"#. {cline}\n")
+
+            # Flags (#, fuzzy, c-format, ...).
+            if e.flags:
+                f.write(f"#, {', '.join(e.flags)}\n")
 
             # msgctxt
             if e.ctx:

@@ -198,10 +198,16 @@ def cmd_import(args):
 
     # Convert PO entries to database format
     db_entries = []
+    fuzzy_skipped = 0
     for e in po_entries:
         if e.is_header:
             continue
         if not e.msgid:
+            continue
+
+        # Fuzzy entries are unreviewed: keep them out of the runtime catalog.
+        if "fuzzy" in e.flags:
+            fuzzy_skipped += 1
             continue
 
         forms = {}
@@ -219,6 +225,8 @@ def cmd_import(args):
     print(f"OK: imported {lang}")
     print(f"  - entries written: {written}")
     print(f"  - entries skipped: {skipped}")
+    if fuzzy_skipped:
+        print(f"  - fuzzy skipped: {fuzzy_skipped}")
     print(f"  - database: {db_path}")
 
     return 0
@@ -252,21 +260,25 @@ def cmd_check(args):
             continue
         total += 1
 
+        is_fuzzy = "fuzzy" in e.flags
         if e.is_plural:
             # Plural forms: all msgstr[N] must have values
-            if e.msgstr_plural and all(v for v in e.msgstr_plural.values()):
+            complete = bool(e.msgstr_plural) and all(
+                v for v in e.msgstr_plural.values()
+            )
+            if complete and is_fuzzy:
+                fuzzy += 1
+            elif complete:
                 translated += 1
             else:
                 untranslated += 1
         else:
-            if e.msgstr:
+            if e.msgstr and is_fuzzy:
+                fuzzy += 1
+            elif e.msgstr:
                 translated += 1
             else:
                 untranslated += 1
-
-        # Check fuzzy flag
-        if "fuzzy" in e.comment:
-            fuzzy += 1
 
     print(f"Translation check: {lang}")
     print(f"  - total entries: {total}")
@@ -277,10 +289,13 @@ def cmd_check(args):
 
     if untranslated > 0:
         print(f"\nWarning: {untranslated} untranslated entry(ies)")
+    if fuzzy:
+        print(f"Warning: {fuzzy} fuzzy entry(ies) need review")
+    if untranslated > 0 or fuzzy > 0:
         return 1
-    else:
-        print("\nOK: translation is complete")
-        return 0
+
+    print("\nOK: translation is complete")
+    return 0
 
 
 # ---------------------------------------------------------------------------
