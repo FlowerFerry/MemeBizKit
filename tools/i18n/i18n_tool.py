@@ -4,7 +4,7 @@ export them as PO files, and import translated PO files into SQLite databases.
 
 Usage:
     i18n_tool.py extract [--config CONFIG] [-o OUTPUT] [--sources DIR...] [--functions FUNC...]
-    i18n_tool.py import --po FILE --db FILE [--lang CODE]
+    i18n_tool.py import --po FILE --db FILE [--lang CODE] [--prune]
     i18n_tool.py check --po FILE [--pot FILE]
     i18n_tool.py stats --db FILE [--lang CODE]
 """
@@ -21,7 +21,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from cpp_lexer import scan_file, ExtractStats
 from po_file import PoEntry, read_po, write_po, get_header
-from db_writer import write_entries, read_entries, normalize_lang, guess_plural_rule
+from db_writer import write_entries, read_entries, normalize_lang, guess_plural_rule, plural_form_count
 
 
 # ---------------------------------------------------------------------------
@@ -195,6 +195,7 @@ def cmd_import(args):
     plural_rule = header.get("Plural-Forms", "")
     if not plural_rule:
         plural_rule = guess_plural_rule(lang)
+    nplurals = plural_form_count(plural_rule, lang)
 
     # Convert PO entries to database format
     db_entries = []
@@ -205,28 +206,38 @@ def cmd_import(args):
         if not e.msgid:
             continue
 
-        # Fuzzy entries are unreviewed: keep them out of the runtime catalog.
+        # Fuzzy entries are unreviewed: keep them out of the runtime catalog
+        # and remove any previous translation stored under the same key.
         if "fuzzy" in e.flags:
             fuzzy_skipped += 1
+            db_entries.append((e.ctx, e.msgid, {}))
             continue
 
-        forms = {}
         if e.is_plural:
-            forms = e.msgstr_plural
+            forms = {i: e.msgstr_plural.get(i, "") for i in range(nplurals)}
+            if not all(forms.values()):
+                # A partial plural is not a usable translation.
+                forms = {}
         else:
-            forms = {0: e.msgstr}
+            forms = {0: e.msgstr} if e.msgstr else {}
 
         db_entries.append((e.ctx, e.msgid, forms))
 
     # Write to database
     db_path = args.db
-    written, skipped = write_entries(db_path, lang, db_entries, plural_rule, verbose=args.verbose)
+    written, skipped, removed, pruned = write_entries(
+        db_path, lang, db_entries, plural_rule,
+        verbose=args.verbose, prune=args.prune)
 
     print(f"OK: imported {lang}")
     print(f"  - entries written: {written}")
     print(f"  - entries skipped: {skipped}")
+    if removed:
+        print(f"  - entries removed: {removed}")
     if fuzzy_skipped:
         print(f"  - fuzzy skipped: {fuzzy_skipped}")
+    if pruned:
+        print(f"  - rows pruned: {pruned}")
     print(f"  - database: {db_path}")
 
     return 0
@@ -249,6 +260,8 @@ def cmd_check(args):
 
     header = get_header(po_entries)
     lang = header.get("Language", "unknown")
+    plural_rule = header.get("Plural-Forms", "") or guess_plural_rule(lang)
+    nplurals = plural_form_count(plural_rule, lang)
 
     total = 0
     translated = 0
@@ -262,10 +275,9 @@ def cmd_check(args):
 
         is_fuzzy = "fuzzy" in e.flags
         if e.is_plural:
-            # Plural forms: all msgstr[N] must have values
-            complete = bool(e.msgstr_plural) and all(
-                v for v in e.msgstr_plural.values()
-            )
+            # Every form the language needs must have a value; omitted form
+            # lines count as missing, not merely "not present in the file".
+            complete = all(e.msgstr_plural.get(i) for i in range(nplurals))
             if complete and is_fuzzy:
                 fuzzy += 1
             elif complete:
@@ -370,6 +382,8 @@ def main():
     p_import.add_argument("--po", required=True, help="PO file path")
     p_import.add_argument("--db", required=True, help="database path")
     p_import.add_argument("--lang", help="target language (override Language field in PO file)")
+    p_import.add_argument("--prune", action="store_true",
+                          help="delete translations for entries absent from the PO")
     p_import.add_argument("-v", "--verbose", action="store_true", help="verbose output")
 
     # check

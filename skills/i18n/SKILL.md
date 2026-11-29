@@ -84,6 +84,7 @@ CLI options worth knowing:
 - `extract --sources DIR... --functions NAME...` override the config file
 - `extract -o FILE` choose the output path
 - `import --lang CODE` override the PO `Language` header
+- `import --prune` delete translations for entries that are absent from the PO
 - `--config` points at the JSON configuration
 
 ## Configuration file
@@ -243,11 +244,13 @@ python tools/i18n/i18n_tool.py stats --db locales/translations.db
 : The PO file has an empty `Language` header. Fill it in, or pass `--lang zh-CN`.
 
 `WARN: N untranslated entry(ies)`
-: `msgstr` (or some `msgstr[N]`) is still empty. That is expected while translation
-  is in progress; `import` skips those entries.
+: `msgstr` (or one of the plural forms the language needs) is still empty. `import`
+  replaces the entry: it deletes any previous translation stored under the same key
+  and writes nothing, so a cleared, fuzzy or incomplete entry is no longer served.
+  Pass `--prune` to also delete translations for entries that are absent from the PO.
 
-Import writes with `INSERT OR REPLACE`, so re-importing an updated file is safe and
-idempotent.
+Import replaces each entry it contains (delete + insert). Re-importing the same file
+is idempotent; entries absent from the PO are kept unless `--prune` is used.
 
 ## Performance notes
 

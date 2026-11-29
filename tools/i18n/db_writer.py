@@ -1,5 +1,6 @@
 """Write PO translations into a SQLite database (schema matches catalog.h)."""
 
+import re
 import sqlite3
 import os
 
@@ -71,11 +72,29 @@ def guess_plural_rule(lang):
     return BUILTIN_RULES[fam]
 
 
-def write_entries(db_path, lang, entries, plural_rule="", verbose=False):
+_NPLURALS_RE = re.compile(r"nplurals\s*=\s*(\d+)")
+
+
+def plural_form_count(plural_rule, lang):
+    """Return the number of plural forms (nplurals) for a language."""
+    match = _NPLURALS_RE.search(plural_rule or "")
+    if match:
+        count = int(match.group(1))
+        if count > 0:
+            return count
+    match = _NPLURALS_RE.search(guess_plural_rule(lang))
+    return int(match.group(1)) if match else 2
+
+
+def write_entries(db_path, lang, entries, plural_rule="", verbose=False, prune=False):
     """Write translation entries into the database.
 
-    entries: [(ctx, msgid, {form: msgstr})]
-    Returns (written count, skipped count).
+    entries: [(ctx, msgid, {form: msgstr})]. An empty forms dict removes the
+    old rows for that key (retraction / incomplete translation).
+    prune: delete rows for this language whose (ctx, msgid) is absent from
+    entries.
+
+    Returns (written entries, skipped entries, removed entries, pruned rows).
     """
     d = os.path.dirname(os.path.abspath(db_path))
     if d and not os.path.isdir(d):
@@ -94,12 +113,23 @@ def write_entries(db_path, lang, entries, plural_rule="", verbose=False):
 
         written = 0
         skipped = 0
+        removed = 0
         for ctx, msgid, forms in entries:
-            # Every form is empty, so the entry is untranslated: skip it.
+            # Replace the entry: delete it first so stale forms and removed
+            # translations do not survive an update.
+            cur = conn.execute(
+                "DELETE FROM i18n_message WHERE lang=? AND ctx=? AND msgid=?",
+                (lang, ctx, msgid))
+            had_rows = cur.rowcount > 0
+
             non_empty = {k: v for k, v in forms.items() if v}
             if not non_empty:
-                skipped += 1
+                if had_rows:
+                    removed += 1
+                else:
+                    skipped += 1
                 continue
+
             for form, text in sorted(non_empty.items()):
                 conn.execute(
                     "INSERT OR REPLACE INTO i18n_message "
@@ -107,8 +137,21 @@ def write_entries(db_path, lang, entries, plural_rule="", verbose=False):
                     (lang, ctx, msgid, form, text))
             written += 1
 
+        pruned = 0
+        if prune:
+            keys = {(ctx, msgid) for ctx, msgid, _ in entries}
+            rows = conn.execute(
+                "SELECT DISTINCT ctx, msgid FROM i18n_message WHERE lang=?",
+                (lang,)).fetchall()
+            for ctx, msgid in rows:
+                if (ctx, msgid) not in keys:
+                    cur = conn.execute(
+                        "DELETE FROM i18n_message WHERE lang=? AND ctx=? AND msgid=?",
+                        (lang, ctx, msgid))
+                    pruned += cur.rowcount
+
         conn.commit()
-        return written, skipped
+        return written, skipped, removed, pruned
     finally:
         conn.close()
 
