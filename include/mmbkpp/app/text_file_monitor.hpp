@@ -21,6 +21,31 @@
 
 namespace mmbkpp::app {
 
+    //! @brief Watches a text file and parses it again whenever it changes.
+    //!
+    //! Lifecycle / threading contract:
+    //!
+    //! start() / stop():
+    //! - The monitor must be stopped before it is destroyed; the destructor does
+    //!   not stop it.
+    //! - Internal loop (start() with no argument): start() creates a worker
+    //!   thread that runs the loop. stop() posts the stop event and joins the
+    //!   thread, so it blocks until the handles are closed and the thread has
+    //!   exited.
+    //! - External loop (start(uv_loop_t*)): the host owns the loop. stop() only
+    //!   posts the stop event and returns immediately; a return value of 0 does
+    //!   NOT mean the handles are already closed.
+    //!
+    //! External-loop shutdown:
+    //! - After stop() returns, let the host loop run once (or until the stop
+    //!   event is processed) so __on_stop() can close the handles. Only after
+    //!   that iteration may the monitor be destroyed; destroying it earlier
+    //!   leaves callbacks in the loop that capture a dead object.
+    //! - Do not call stop() from the loop thread and then block waiting for the
+    //!   stop event: that waits for the thread that is running stop().
+    //! - start() after an external stop reuses the same loop; pass the same
+    //!   uv_loop_t* again. Starting with a different loop, or with the internal
+    //!   flavour, returns -1 until the monitor is destroyed.
     template<typename _Object>
     struct txtfile_monitor
     {
@@ -58,6 +83,7 @@ namespace mmbkpp::app {
         std::thread thread_;
         std::shared_ptr<uvw::Loop> loop_;
         bool internal_loop_;
+        bool external_stopped_;
         uint32_t max_file_size_;
         memepp::string filepath_;
         std::shared_ptr<object_t>  curr_object_;
@@ -72,6 +98,7 @@ namespace mmbkpp::app {
     template<typename _Object>
     txtfile_monitor<_Object>::txtfile_monitor():
         internal_loop_(false),
+        external_stopped_(false),
         max_file_size_(1024 * 1024 * 10)
     {
     }
@@ -120,56 +147,106 @@ namespace mmbkpp::app {
         if (filepath_.empty())
             return -1;
 
-        if (loop_ != nullptr)
-            return -1;
-
-        if (_loop == nullptr) {
-            loop_ = uvw::loop::create();
-            internal_loop_ = true;
-        }
-        else {
-            loop_ = uvw::loop::create(_loop);
-            internal_loop_ = false;
-        }
-
         auto filepath = filepath_;
-        locker.unlock();
-
         auto path = mm_to<std::string>(filepath);
+
+        // Validate the path before creating the loop or any handle, so a bad
+        // configuration never leaves a half-initialised monitor behind.
         if (ghc::filesystem::is_directory(path))
             return -1;
-        __check_exist_and_create(filepath);
 
-        async_stop_ = loop_->resource<uvw::AsyncHandle>();
-        async_stop_->on<uvw::AsyncEvent>([this](const uvw::AsyncEvent&, uvw::AsyncHandle& _handle) 
-        {
-            __on_stop(_handle);
-        });
+        bool reuse_loop = false;
+        if (loop_ != nullptr) {
+            if (!external_stopped_)
+                return -1;
 
-        fs_ev_ = loop_->resource<uvw::FsEventHandle>();
-        fs_ev_->on<uvw::FsEventEvent>([this](const uvw::FsEventEvent& _ev, uvw::FsEventHandle& _h) 
-        {
-            __on_fs_event(_ev, _h);
-        });
-        fs_ev_->on<uvw::ErrorEvent>([this](const uvw::ErrorEvent& _ev, uvw::FsEventHandle&) 
-        {
-        });
+            // An external loop stopped by __on_stop keeps its wrapper so it
+            // can be reused here; destroying the wrapper would close the host
+            // loop. The caller must pass the same loop again.
+            if (_loop == nullptr || _loop != loop_->raw())
+                return -1;
+
+            external_stopped_ = false;
+            reuse_loop = true;
+        }
+
+        if (!reuse_loop) {
+            if (_loop == nullptr) {
+                loop_ = uvw::loop::create();
+                internal_loop_ = true;
+            }
+            else {
+                loop_ = uvw::loop::create(_loop);
+                internal_loop_ = false;
+            }
+        }
+        locker.unlock();
+
+        try {
+            __check_exist_and_create(filepath);
+
+            async_stop_ = loop_->resource<uvw::AsyncHandle>();
+            async_stop_->on<uvw::AsyncEvent>([this](const uvw::AsyncEvent&, uvw::AsyncHandle& _handle) 
+            {
+                __on_stop(_handle);
+            });
+
+            fs_ev_ = loop_->resource<uvw::FsEventHandle>();
+            fs_ev_->on<uvw::FsEventEvent>([this](const uvw::FsEventEvent& _ev, uvw::FsEventHandle& _h) 
+            {
+                __on_fs_event(_ev, _h);
+            });
+            fs_ev_->on<uvw::ErrorEvent>([this](const uvw::ErrorEvent& _ev, uvw::FsEventHandle&) 
+            {
+            });
 
 #ifdef MMBKPP_WRAP_UVW_3_0_DISABLED
-        fs_ev_->start(path, uvw::FsEventHandle::Event::STAT);
+            fs_ev_->start(path, uvw::FsEventHandle::Event::STAT);
 #else
-        fs_ev_->start(path, uvw::fs_event_handle::event_flags::STAT);
+            fs_ev_->start(path, uvw::fs_event_handle::event_flags::STAT);
 #endif
 
-        locker.lock();
-        if (internal_loop_) {
-            thread_ = std::thread([this]() 
-            {
-                loop_->run();
-            });
+            locker.lock();
+            if (internal_loop_) {
+                thread_ = std::thread([this]() 
+                {
+                    loop_->run();
+                });
+            }
+            
+            __read_file_once();
         }
-        
-        __read_file_once();
+        catch (...) {
+            // Any failure after the loop was created must restore the initial
+            // state so the monitor can be started again.
+            if (locker.owns_lock())
+                locker.unlock();
+
+            if (thread_.joinable()) {
+                if (async_stop_ != nullptr)
+                    async_stop_->send();
+                thread_.join();
+            }
+
+            std::lock_guard<std::mutex> guard(mutex_);
+            if (fs_ev_ != nullptr) {
+                fs_ev_->stop();
+                fs_ev_->close();
+                fs_ev_.reset();
+            }
+            if (file_ != nullptr) {
+                file_->close();
+                file_.reset();
+            }
+            if (async_stop_ != nullptr) {
+                async_stop_->close();
+                async_stop_.reset();
+            }
+            loop_ = nullptr;
+            internal_loop_ = false;
+            return -1;
+        }
+
         return 0;
     }
 
@@ -192,9 +269,17 @@ namespace mmbkpp::app {
 
         if (internal_loop_) {
             locker.unlock();
-            thread_.join();
+            // A failed start() may leave internal_loop_ set without a running
+            // thread; only join a thread that was actually started.
+            if (thread_.joinable())
+                thread_.join();
+            locker.lock();
+            loop_ = nullptr;
+            internal_loop_ = false;
         }
-        loop_ = nullptr;
+        // External loop: __on_stop runs on the loop thread, closes the handles
+        // and clears loop_ there. Clearing loop_ here would make __on_stop
+        // return early and leave the handles registered on the host loop.
         return 0;
     }
 
@@ -249,6 +334,14 @@ namespace mmbkpp::app {
             async_stop_.reset();
         }
 
+        // The loop reference is released only after the handles were closed.
+        // For an internal loop the owner thread is still inside run(); the
+        // reference is dropped by stop() after join. For an external loop keep
+        // the wrapper (destroying it inside the running loop would close the
+        // host loop) and mark the stop as complete so start() can reuse it.
+        if (!internal_loop_) {
+            external_stopped_ = true;
+        }
     }
 
     template<typename _Object>

@@ -288,3 +288,35 @@ TEST_CASE("txtfile_monitor - multiple file modifications", "[txtfile_monitor]")
         REQUIRE(last_content == "v4");
     }
 }
+
+// ---------------------------------------------------------------------------
+// R09: a failed start() must not leave the monitor half-initialised.
+// ---------------------------------------------------------------------------
+TEST_CASE("txtfile_monitor - directory start failure leaves no half state", "[txtfile_monitor][R09]")
+{
+    MonitorTempDir tmp;
+
+    auto dir = tmp.path / "adirectory";
+    ghc::filesystem::create_directories(dir);
+
+    auto filepath = tmp.path / "watch.txt";
+    {
+        std::ofstream ofs(filepath.native());
+        ofs << "init";
+    }
+
+    Monitor m;
+    m.set_filepath(to_mm(dir));
+
+    // Starting on a directory must fail before any loop/thread is created.
+    REQUIRE(m.start() == -1);
+
+    // Nothing was created, so stop() reports "not started" instead of joining
+    // a thread that was never launched.
+    REQUIRE(m.stop() == -1);
+
+    // The monitor must still be startable with a valid file.
+    m.set_filepath(to_mm(filepath));
+    REQUIRE(m.start() == 0);
+    REQUIRE(m.stop() == 0);
+}
