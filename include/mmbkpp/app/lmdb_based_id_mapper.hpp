@@ -165,14 +165,13 @@ inline std::tuple<typename lmdb_based_id_mapper<_NumTy>::num_t, mgpp::err>
         return std::make_tuple(num_t(-1), err);
     }
 
-    if (val.mv_size < sizeof(num_t)) {
-        return std::make_tuple(num_t(-1), mgpp::err{ MGEC__ERR, 
-            "invalid lmdb value size for lmdb_based_id_mapper" });
-    }
-
+    // Take the stored little-endian integer and convert it to num_t.
+    // Shorter values are zero-extended, longer values keep their low bytes.
     num_t num_id = 0;
-    for (size_t i = 0; i < sizeof(num_id); ++i) {
-        num_id |= (num_t)((uint8_t*)val.mv_data)[i] << (i * 8);
+    const uint8_t* value_bytes = static_cast<const uint8_t*>(val.mv_data);
+    const size_t value_size = val.mv_size < sizeof(num_id) ? val.mv_size : sizeof(num_id);
+    for (size_t i = 0; i < value_size; ++i) {
+        num_id |= static_cast<num_t>(value_bytes[i]) << (i * 8);
     }
 
     return std::make_tuple(num_id, mgpp::err::make_ok());
