@@ -530,6 +530,8 @@ inline mgpp::err sqlite3_sequence::set_dir_path_and_move(const memepp::string& _
     if (ecode)
         return mgpp::into_err(ecode);
 
+    mgpp::err first_err = mgpp::err::make_ok();
+
     for (; dir_iter != dir_end; ++dir_iter)
     {
         if (!ghc::filesystem::is_directory(dir_iter->status(ecode)))
@@ -572,6 +574,8 @@ inline mgpp::err sqlite3_sequence::set_dir_path_and_move(const memepp::string& _
                 rename_sqlite_file(
                     index_iter->path(),
                     fmt::format("{}/{}", dst_index_path, index_iter->path().filename().string()), ecode);
+                if (ecode && first_err.ok())
+                    first_err = mgpp::into_err(ecode);
             }
             continue;
         }
@@ -607,6 +611,8 @@ inline mgpp::err sqlite3_sequence::set_dir_path_and_move(const memepp::string& _
                 rename_sqlite_file(
                     index_iter->path(),
                     fmt::format("{}/{}", dst_index_path, node_name), ecode);
+                if (ecode && first_err.ok())
+                    first_err = mgpp::into_err(ecode);
 
                 continue;
             }
@@ -682,11 +688,13 @@ inline mgpp::err sqlite3_sequence::set_dir_path_and_move(const memepp::string& _
                 rename_sqlite_file(
                     index_iter->path(),
                     fmt::format("{}/{}", dst_index_path, node_name), ecode);
+                if (ecode && first_err.ok())
+                    first_err = mgpp::into_err(ecode);
             }
         }
     }
 
-    return mgpp::err::make_ok();
+    return first_err;
 }
 
 inline mgpp::err sqlite3_sequence::set_dir_path_and_nothing(const memepp::string& _path)
@@ -817,6 +825,8 @@ inline mgpp::err sqlite3_sequence::copy_all_to_path(const memepp::string& _path)
     if (ecode)
         return mgpp::into_err(ecode);
 
+    mgpp::err first_err = mgpp::err::make_ok();
+
     for (; dir_iter != dir_end; ++dir_iter)
     {
         if (!ghc::filesystem::is_directory(dir_iter->status(ecode)))
@@ -864,6 +874,8 @@ inline mgpp::err sqlite3_sequence::copy_all_to_path(const memepp::string& _path)
                     fmt::format("{}/{}", dst_index_path, index_iter->path().filename().string()), 
                     ecode
                 );
+                if (ecode && first_err.ok())
+                    first_err = mgpp::into_err(ecode);
             }
             continue;
         }
@@ -901,6 +913,8 @@ inline mgpp::err sqlite3_sequence::copy_all_to_path(const memepp::string& _path)
                     fmt::format("{}/{}", dst_index_path, index_iter->path().filename().string()), 
                     ecode
                 );
+                if (ecode && first_err.ok())
+                    first_err = mgpp::into_err(ecode);
                 continue;
             }
 
@@ -969,11 +983,13 @@ inline mgpp::err sqlite3_sequence::copy_all_to_path(const memepp::string& _path)
                 index_iter->path(),
                 fmt::format("{}/{}", dst_index_path, node_name),
                 ecode);
+            if (ecode && first_err.ok())
+                first_err = mgpp::into_err(ecode);
 
         }
     }
 
-    return mgpp::err::make_ok();
+    return first_err;
 }
 
 inline void sqlite3_sequence::set_file_prefix(const memepp::string& _prefix)
@@ -1438,6 +1454,7 @@ outcome::checked<sqlite3_sequence::count_t, mgpp::err>
         return outcome::failure(mgpp::err{ MGEC__NOENT, "dir not exists" });
     }
 
+    std::error_code remove_err;
     mmint_t total_kb = 0;
     size_t total_count = 0;
     std::map<node_id_t, std::set<index_id_t>> all_nodes;
@@ -1579,6 +1596,8 @@ outcome::checked<sqlite3_sequence::count_t, mgpp::err>
                 log(level_t::trace, mm_view(
                     fmt::format("try_clean_dir_to_limit; remove file operations; the file has been idle; file_path='{}'", fpath)));
                 remove_sqlite_file(mm_to<memepp::native_string>(fpath), ecode);
+                if (ecode && !remove_err)
+                    remove_err = ecode;
                 ++count;
             }
             continue;
@@ -1597,6 +1616,8 @@ outcome::checked<sqlite3_sequence::count_t, mgpp::err>
                 log(level_t::trace, mm_view(
                     fmt::format("try_clean_dir_to_limit; remove file operations; the file has been idle; file_path='{}'", fpath)));
                 remove_sqlite_file(mm_to<memepp::native_string>(fpath), ecode);
+                if (ecode && !remove_err)
+                    remove_err = ecode;
                 ++count;
                 continue;
             }
@@ -1631,6 +1652,8 @@ outcome::checked<sqlite3_sequence::count_t, mgpp::err>
                 log(level_t::trace, mm_view(
                     fmt::format("try_clean_dir_to_limit; remove file operations; file_path='{}'", fpath)));
                 remove_sqlite_file(native_fpath, ecode);
+                if (ecode && !remove_err)
+                    remove_err = ecode;
             }
             ++count;
         }
@@ -1639,6 +1662,8 @@ outcome::checked<sqlite3_sequence::count_t, mgpp::err>
     log(level_t::info, mm_view(
         fmt::format("try_clean_dir_to_limit; total_kb={}, removed avg_kb={}, removed count={}", 
         total_kb, avg_kb, count)));
+    if (remove_err)
+        return outcome::failure(mgpp::into_err(remove_err));
     return outcome::success(count);
 }
 
@@ -1666,6 +1691,7 @@ outcome::checked<sqlite3_sequence::count_t, mgpp::err>
     auto file_suffix = mm_into<memepp::native_string>(memepp::string{ "." + file_suffix_ });
 
     count_t count = 0;
+    std::error_code remove_err;
     for (; dir_iter != dir_end; ++dir_iter) 
     {
         if (!ghc::filesystem::is_directory(dir_iter->status(ecode))) 
@@ -1731,6 +1757,8 @@ outcome::checked<sqlite3_sequence::count_t, mgpp::err>
                     fmt::format("try_clean_dir_by_removing_out_of_range; "
                         "remove file operations; the file has been idle; file_path='{}'", path.second.string())));
                 remove_sqlite_file(path.second, ecode);
+                if (ecode && !remove_err)
+                    remove_err = ecode;
                 ++count;
             }
             continue;
@@ -1749,6 +1777,8 @@ outcome::checked<sqlite3_sequence::count_t, mgpp::err>
                     fmt::format("try_clean_dir_by_removing_out_of_range; "
                         "remove file operations; the file has been idle; file_path='{}'", path.second.string())));
                 remove_sqlite_file(path.second, ecode);
+                if (ecode && !remove_err)
+                    remove_err = ecode;
                 ++count;
                 continue;
             }
@@ -1784,6 +1814,8 @@ outcome::checked<sqlite3_sequence::count_t, mgpp::err>
                     fmt::format("try_clean_dir_by_removing_out_of_range; "
                         "remove file operations; file_path='{}'", path.second.string())));
                 remove_sqlite_file(path.second, ecode);
+                if (ecode && !remove_err)
+                    remove_err = ecode;
             }
             ++count;
         }
@@ -1791,6 +1823,8 @@ outcome::checked<sqlite3_sequence::count_t, mgpp::err>
 
     log(level_t::trace, mm_view(
         fmt::format("try_clean_dir_by_removing_out_of_range; removed count={}", count)));
+    if (remove_err)
+        return outcome::failure(mgpp::into_err(remove_err));
     return outcome::success(count);
 }
 
@@ -2186,11 +2220,19 @@ inline void sqlite3_sequence::on_close_hdl(const std::shared_ptr<void>& _userdat
                     mm_to<memepp::native_string>(std::get<1>(copy_to)),
                     ecode);
                 if (ecode) {
+                    seq->log(level_t::error, mm_view(fmt::format(
+                        "on_close_hdl; copy failed; to='{}', error='{}'",
+                        std::get<1>(copy_to), ecode.message())));
                     continue;
                 }
             }
             
             rename_sqlite_file(old_filepath, mm_to<memepp::native_string>(new_filepath), ecode);
+            if (ecode) {
+                seq->log(level_t::error, mm_view(fmt::format(
+                    "on_close_hdl; rename failed; to='{}', error='{}'",
+                    new_filepath, ecode.message())));
+            }
             // Just copy it once
             return;
         }
@@ -2222,6 +2264,9 @@ inline void sqlite3_sequence::on_close_hdl(const std::shared_ptr<void>& _userdat
                 mm_to<memepp::native_string>(std::get<1>(copy_to)),
                 ecode);
             if (ecode) {
+                seq->log(level_t::error, mm_view(fmt::format(
+                    "on_close_hdl; copy failed; from='{}', to='{}', error='{}'",
+                    old_filepath, std::get<1>(copy_to), ecode.message())));
                 continue;
             }
         }
@@ -2240,7 +2285,9 @@ inline void sqlite3_sequence::on_close_hdl(const std::shared_ptr<void>& _userdat
             fmt::format("on_close_hdl; remove file operations; file_path='{}'", old_filepath)));
         remove_sqlite_file(mm_to<memepp::native_string>(old_filepath), ecode);
         if (ecode) {
-            // TODO: log
+            seq->log(level_t::error, mm_view(fmt::format(
+                "on_close_hdl; remove failed; path='{}', error='{}'",
+                old_filepath, ecode.message())));
         }
     }
 
@@ -2264,6 +2311,8 @@ inline void sqlite3_sequence::on_preclose_hdl(sqlite3_hdl* _hdl, const std::shar
 inline void sqlite3_sequence::copy_sqlite_file(
     const ghc::filesystem::path& _from, const ghc::filesystem::path& _to, std::error_code& _ec)
 {
+    _ec.clear();
+
     auto wal_from = _from;
     auto wal_to   = _to;
     auto shm_from = _from;
@@ -2273,22 +2322,25 @@ inline void sqlite3_sequence::copy_sqlite_file(
     shm_from += MMN_TEXT("-shm");
     shm_to   += MMN_TEXT("-shm");
 
-    std::error_code ign;
     mghw_harddisk_freespace_t free_space = { sizeof(mghw_harddisk_freespace_t) };
     do {
         auto to = _to.string();
         if (mghw_get_harddisk_freespace_by_path(to.c_str(), to.size(), &free_space))
             break;
+        std::error_code size_ec;
         size_t total_size = 0;
-        size_t file_size = 0;
-        total_size += ghc::filesystem::file_size(_from, _ec);
-        if (_ec)
+        size_t file_size = ghc::filesystem::file_size(_from, size_ec);
+        if (size_ec) {
+            _ec = size_ec;
             return;
-        file_size = ghc::filesystem::file_size(wal_from, ign);
-        if (!ign)
+        }
+        total_size += file_size;
+        file_size = ghc::filesystem::file_size(wal_from, size_ec);
+        if (!size_ec)
             total_size += file_size;
-        file_size = ghc::filesystem::file_size(shm_from, ign);
-        if (!ign)
+        size_ec.clear();
+        file_size = ghc::filesystem::file_size(shm_from, size_ec);
+        if (!size_ec)
             total_size += file_size;
 
         if (total_size > free_space.avail)
@@ -2298,10 +2350,34 @@ inline void sqlite3_sequence::copy_sqlite_file(
         }
     } while(0);
 
-    ghc::filesystem::copy(_from, _to, _ec);
-    if (_ec)
+    // The -wal file carries commits that are not checkpointed into the main
+    // file yet. Copy it first and abort on failure, so the main file is never
+    // copied without its WAL.
+    bool wal_copied = false;
+    std::error_code exists_ec;
+    if (ghc::filesystem::exists(wal_from, exists_ec) && !exists_ec) {
+        ghc::filesystem::copy(wal_from, wal_to, _ec);
+        if (_ec)
+            return;
+        wal_copied = true;
+    }
+    else if (exists_ec) {
+        _ec = exists_ec;
         return;
-    ghc::filesystem::copy(wal_from, wal_to, ign);
+    }
+
+    ghc::filesystem::copy(_from, _to, _ec);
+    if (_ec) {
+        if (wal_copied) {
+            std::error_code ign;
+            ghc::filesystem::remove(wal_to, ign);
+        }
+        return;
+    }
+
+    // The -shm file is a rebuildable shared-memory index; its failure is not
+    // fatal.
+    std::error_code ign;
     ghc::filesystem::copy(shm_from, shm_to, ign);
     // TO_DO: fsync dir if needed
 }
@@ -2309,6 +2385,8 @@ inline void sqlite3_sequence::copy_sqlite_file(
 inline void sqlite3_sequence::rename_sqlite_file(
     const ghc::filesystem::path& _from, const ghc::filesystem::path& _to, std::error_code& _ec)
 {
+    _ec.clear();
+
     auto wal_from = _from;
     auto wal_to   = _to;
     auto shm_from = _from;
@@ -2318,22 +2396,25 @@ inline void sqlite3_sequence::rename_sqlite_file(
     shm_from += MMN_TEXT("-shm");
     shm_to   += MMN_TEXT("-shm");
 
-    std::error_code ign;
     mghw_harddisk_freespace_t free_space = { sizeof(mghw_harddisk_freespace_t) };
     do {
         auto to = _to.string();
         if (mghw_get_harddisk_freespace_by_path(to.c_str(), to.size(), &free_space))
             break;
+        std::error_code size_ec;
         size_t total_size = 0;
-        size_t file_size = 0;
-        total_size += ghc::filesystem::file_size(_from, _ec);
-        if (_ec)
+        size_t file_size = ghc::filesystem::file_size(_from, size_ec);
+        if (size_ec) {
+            _ec = size_ec;
             return;
-        file_size = ghc::filesystem::file_size(wal_from, ign);
-        if (!ign)
+        }
+        total_size += file_size;
+        file_size = ghc::filesystem::file_size(wal_from, size_ec);
+        if (!size_ec)
             total_size += file_size;
-        file_size = ghc::filesystem::file_size(shm_from, ign);
-        if (!ign)
+        size_ec.clear();
+        file_size = ghc::filesystem::file_size(shm_from, size_ec);
+        if (!size_ec)
             total_size += file_size;
 
         if (total_size > free_space.avail)
@@ -2346,27 +2427,97 @@ inline void sqlite3_sequence::rename_sqlite_file(
     ghc::filesystem::rename(_from, _to, _ec);
     if (_ec)
         return;
-    ghc::filesystem::rename(wal_from, wal_to, ign);
-    ghc::filesystem::rename(shm_from, shm_to, ign);
+
+    // The -wal file must move together with the main file. If it cannot be
+    // moved, roll the main rename back so the operation fails as a whole.
+    std::error_code exists_ec;
+    if (ghc::filesystem::exists(wal_from, exists_ec) && !exists_ec) {
+        std::error_code wal_ec;
+        ghc::filesystem::rename(wal_from, wal_to, wal_ec);
+        if (wal_ec) {
+            std::error_code rollback_ec;
+            ghc::filesystem::rename(_to, _from, rollback_ec);
+            _ec = rollback_ec ? rollback_ec : wal_ec;
+            return;
+        }
+    }
+    else if (exists_ec) {
+        std::error_code rollback_ec;
+        ghc::filesystem::rename(_to, _from, rollback_ec);
+        _ec = rollback_ec ? rollback_ec : exists_ec;
+        return;
+    }
+
+    // The -shm file is a rebuildable index; move it best effort.
+    std::error_code ign;
+    if (ghc::filesystem::exists(shm_from, ign) && !ign) {
+        ign.clear();
+        ghc::filesystem::rename(shm_from, shm_to, ign);
+    }
+
     auto from_dir = ghc::filesystem::absolute(_from).lexically_normal().parent_path();
     auto to_dir   = ghc::filesystem::absolute(_to  ).lexically_normal().parent_path();
     if (from_dir != to_dir) {
         // TO_DO: fsync both dirs if needed
         if (!from_dir.empty()) {
         }
-        if (!to_dir.empty()) {   
+        if (!to_dir.empty()) {
         }
     }
 }
 
 inline bool sqlite3_sequence::remove_sqlite_file(const ghc::filesystem::path& _path, std::error_code& _ec)
 {
+    _ec.clear();
+
+    auto wal_path = _path;
+    wal_path += MMN_TEXT("-wal");
+    auto quarantined_path = _path;
+    quarantined_path += MMN_TEXT("-wal.removing");
+
+    // The -wal file carries commits that are not checkpointed yet. Move it
+    // aside first so it cannot be replayed after the main file is removed, and
+    // abort before touching the main file if that is not possible.
+    bool quarantined = false;
+    std::error_code exists_ec;
+    if (ghc::filesystem::exists(wal_path, exists_ec) && !exists_ec) {
+        std::error_code ign;
+        ghc::filesystem::remove(quarantined_path, ign);
+        std::error_code rename_ec;
+        ghc::filesystem::rename(wal_path, quarantined_path, rename_ec);
+        if (rename_ec) {
+            _ec = rename_ec;
+            return false;
+        }
+        quarantined = true;
+    }
+    else if (exists_ec) {
+        _ec = exists_ec;
+        return false;
+    }
+
     bool result = ghc::filesystem::remove(_path, _ec);
-    if (_ec)
+    if (_ec) {
+        if (quarantined) {
+            std::error_code rollback_ec;
+            ghc::filesystem::rename(quarantined_path, wal_path, rollback_ec);
+            if (rollback_ec)
+                _ec = rollback_ec;
+        }
         return result;
-    
+    }
+
+    if (quarantined) {
+        std::error_code remove_ec;
+        ghc::filesystem::remove(quarantined_path, remove_ec);
+        if (remove_ec) {
+            _ec = remove_ec;
+            return result;
+        }
+    }
+
+    // The -shm file is a rebuildable index; its failure is not fatal.
     std::error_code ign;
-    ghc::filesystem::remove(_path.native() + MMN_TEXT("-wal"), ign);
     ghc::filesystem::remove(_path.native() + MMN_TEXT("-shm"), ign);
     // TO_DO: fsync dir if needed
     
