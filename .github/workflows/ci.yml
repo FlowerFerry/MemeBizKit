@@ -41,6 +41,8 @@ jobs:
         run: cmake --build build
       - name: Test
         run: ctest --test-dir build --output-on-failure
+      - name: Run i18n extractor tests
+        run: python3 -m unittest discover -s tools/i18n/tests -v
 
   linux-gcc-x86:
     runs-on: ubuntu-latest

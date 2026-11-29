@@ -490,7 +490,7 @@ def extract_from_tokens(toks, relpath, funcs, entries, stats):
             if not is_decl:
                 # Not a declaration, so it is a run-time (dynamic) call: record it.
                 snippet = _decode(b"".join(x.raw for x in toks[i:close_idx + 1]))[:120]
-                stats.dynamic.append((relpath, t.line, _decode(snippet)))
+                stats.dynamic.append((relpath, t.line, snippet))
             
             i = close_idx + 1
             continue
