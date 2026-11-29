@@ -281,6 +281,7 @@ target_compile_features(${PROJECT_NAME} PRIVATE cxx_std_17)
 target_compile_definitions(${PROJECT_NAME} PRIVATE
     FMT_HEADER_ONLY
     UVW_AS_LIB
+    MMBKPP_LMDB_TEST_FAULTS
 )
 
 if(MSVC)

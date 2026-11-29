@@ -520,3 +520,35 @@ TEST_CASE("lmdb_based_id_mapper - signed counter exhaustion", "[lmdb_based_id_ma
         REQUIRE(id2 == -1);
     }
 }
+
+#ifdef MMBKPP_LMDB_TEST_FAULTS
+TEST_CASE("lmdb_based_id_mapper - numstr commit failure rolls back strnum", "[lmdb_based_id_mapper]")
+{
+    auto dir = make_temp_dir("rollback");
+    temp_dir_guard dir_guard{ dir };
+
+    using mapper_t = mmbkpp::app::lmdb_based_id_mapper<uint32_t>;
+
+    {
+        mapper_t mapper;
+        mapper.set_dir_path(memepp::string_view{ dir.string().c_str(), static_cast<memepp::string_view::size_type>(dir.string().size()) });
+
+        // Force the second commit to fail after the strnum transaction committed.
+        mapper_t::s_numstr_commit_fail = MDB_MAP_FULL;
+        auto [id, err] = mapper.insert_id(memepp::buffer_view{ memepp::string_view{ "k", 1 } });
+        mapper_t::s_numstr_commit_fail = 0;
+
+        REQUIRE(!err.ok());
+        REQUIRE(id == 0xFFFFFFFFu);
+    }
+
+    {
+        mapper_t mapper;
+        mapper.set_dir_path(memepp::string_view{ dir.string().c_str(), static_cast<memepp::string_view::size_type>(dir.string().size()) });
+
+        // The strnum record must have been removed by the rollback.
+        auto [id, err] = mapper.get_id(memepp::buffer_view{ memepp::string_view{ "k", 1 } });
+        REQUIRE(!err.ok());
+    }
+}
+#endif

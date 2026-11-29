@@ -56,6 +56,12 @@ public:
     mgpp::err remove_id(const memepp::buffer_view& _str_id);
     mgpp::err remove_id(const num_t& _num_id);
 
+#ifdef MMBKPP_LMDB_TEST_FAULTS
+    // Test-only hook: when non-zero, the numstr commit is aborted and this
+    // error is returned instead, so the rollback path can be exercised.
+    inline static int s_numstr_commit_fail = 0;
+#endif
+
 private:
 
     std::tuple<lmdb_env_ptr, mgpp::err> __get_strnum_env() const;
@@ -258,6 +264,7 @@ inline mgpp::err lmdb_based_id_mapper<_NumTy>::insert_id(const memepp::buffer_vi
 
     ec = ::mdb_txn_commit(strnum_txn);
     if (MEGO_SYMBOL__UNLIKELY(ec != 0)) {
+        strnum_txn = nullptr; // commit failure already aborted/finished the txn
         return mgpp::err{ MGEC__ERR, 
             "failed to commit lmdb txn for lmdb_based_id_mapper" };
     }
@@ -267,8 +274,9 @@ inline mgpp::err lmdb_based_id_mapper<_NumTy>::insert_id(const memepp::buffer_vi
 
     ec = ::mdb_txn_commit(numstr_txn);
     if (MEGO_SYMBOL__UNLIKELY(ec != 0)) {
+        numstr_txn = nullptr; // commit failure already aborted/finished the txn
         // remove strnum record
-        strnum_env->do_write(
+        auto rollback_err = strnum_env->do_write(
             [&strnum_env, &strnum_key](::MDB_env* _env, ::MDB_txn* _txn, ::MDB_dbi _dbi) -> mgpp::err 
             {
                 int ec = ::mdb_del(_txn, _dbi, &strnum_key, nullptr);
@@ -278,6 +286,10 @@ inline mgpp::err lmdb_based_id_mapper<_NumTy>::insert_id(const memepp::buffer_vi
                 }
                 return mgpp::err::make_ok();
             });
+        if (MEGO_SYMBOL__UNLIKELY(!!rollback_err)) {
+            return mgpp::err{ MGEC__ERR, 
+                "failed to commit numstr txn and roll back strnum for lmdb_based_id_mapper" };
+        }
 
         return mgpp::err{ MGEC__ERR, 
             "failed to commit lmdb txn for lmdb_based_id_mapper" };
@@ -375,8 +387,8 @@ inline std::tuple<typename lmdb_based_id_mapper<_NumTy>::num_t, mgpp::err>
             for (size_t i = 0; i < sizeof(num_id); ++i)
                 strnum_buf[i] = (num_id >> (i * 8)) & 0xff;
 
-            ::MDB_val strnum_key = { size_t(_str_id.size()), (void*)_str_id.data()};
-            ::MDB_val strnum_val = { sizeof(num_id), strnum_buf };
+            strnum_key = ::MDB_val{ size_t(_str_id.size()), (void*)_str_id.data() };
+            strnum_val = ::MDB_val{ sizeof(num_id), strnum_buf };
 
             ec = ::mdb_put(_txn, _dbi, &strnum_key, &strnum_val, 0);
             if (MEGO_SYMBOL__UNLIKELY(ec != 0)) {
@@ -430,6 +442,7 @@ inline std::tuple<typename lmdb_based_id_mapper<_NumTy>::num_t, mgpp::err>
 
     ec = ::mdb_txn_commit(strnum_txn);
     if (MEGO_SYMBOL__UNLIKELY(ec != 0)) {
+        strnum_txn = nullptr; // commit failure already aborted/finished the txn
         return std::make_tuple(num_t(-1), mgpp::err{ MGEC__ERR, 
             "failed to commit lmdb txn for lmdb_based_id_mapper" });
     }
@@ -437,10 +450,21 @@ inline std::tuple<typename lmdb_based_id_mapper<_NumTy>::num_t, mgpp::err>
     strnum_dbi_cleanup.early_exec();
     strnum_txn_cleanup.cancel();
 
-    ec = ::mdb_txn_commit(numstr_txn);
+#ifdef MMBKPP_LMDB_TEST_FAULTS
+    if (s_numstr_commit_fail != 0) {
+        ::mdb_txn_abort(numstr_txn);
+        numstr_txn = nullptr;
+        ec = s_numstr_commit_fail;
+    }
+    else
+#endif
+    {
+        ec = ::mdb_txn_commit(numstr_txn);
+    }
     if (MEGO_SYMBOL__UNLIKELY(ec != 0)) {
+        numstr_txn = nullptr; // commit failure already aborted/finished the txn
         // remove strnum record
-        strnum_env->do_write(
+        auto rollback_err = strnum_env->do_write(
             [&strnum_key](::MDB_env* _env, ::MDB_txn* _txn, ::MDB_dbi _dbi) -> mgpp::err 
             {
                 int ec = ::mdb_del(_txn, _dbi, &strnum_key, nullptr);
@@ -450,6 +474,10 @@ inline std::tuple<typename lmdb_based_id_mapper<_NumTy>::num_t, mgpp::err>
                 }
                 return mgpp::err::make_ok();
             });
+        if (MEGO_SYMBOL__UNLIKELY(!!rollback_err)) {
+            return std::make_tuple(num_t(-1), mgpp::err{ MGEC__ERR, 
+                "failed to commit numstr txn and roll back strnum for lmdb_based_id_mapper" });
+        }
 
         return std::make_tuple(num_t(-1), mgpp::err{ MGEC__ERR, 
             "failed to commit lmdb txn for lmdb_based_id_mapper" });
@@ -539,6 +567,7 @@ inline mgpp::err lmdb_based_id_mapper<_NumTy>::remove_id(const memepp::buffer_vi
 
     ec = ::mdb_txn_commit(strnum_txn);
     if (MEGO_SYMBOL__UNLIKELY(ec != 0)) {
+        strnum_txn = nullptr; // commit failure already aborted/finished the txn
         return mgpp::err{ MGEC__ERR, 
             "failed to commit lmdb txn for lmdb_based_id_mapper" };
     }
@@ -548,6 +577,7 @@ inline mgpp::err lmdb_based_id_mapper<_NumTy>::remove_id(const memepp::buffer_vi
 
     ec = ::mdb_txn_commit(numstr_txn);
     if (MEGO_SYMBOL__UNLIKELY(ec != 0)) {
+        numstr_txn = nullptr; // commit failure already aborted/finished the txn
         // rollback strnum record
         strnum_env->do_write(
             [&](::MDB_env* _env, ::MDB_txn* _txn, ::MDB_dbi _dbi) -> mgpp::err 
