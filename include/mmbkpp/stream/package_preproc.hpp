@@ -130,6 +130,11 @@ namespace stream {
             if (err.ok() && offset > 0)
             {
                 recv_wait_cache_.remove(0, offset);
+                // The new input follows the bytes still queued in
+                // recv_wait_cache_, so append it there instead of dropping it.
+                // The next call or poll() continues in stream order.
+                if (!_buf.empty())
+                    recv_wait_cache_.append(_buf.data(), _buf.size());
                 return 0;
             }
         }

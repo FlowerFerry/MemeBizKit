@@ -28,6 +28,21 @@ enum class reqhdlr_retry_state_t : uint8_t
 
 using reqhdlr_request_id_t = mmint_t;
 
+//! @brief Event-driven request queue with retry support.
+//!
+//! Threading contract: this class is single-threaded. enqueue(), poll(),
+//! poll_check(), response_success() and response_failure() must all be called
+//! from the same poll thread, and the callbacks are invoked on that thread.
+//!
+//! The _Mutex template parameter exists for a lock owned by the caller (for
+//! example to keep several operations atomic) and for safe callback
+//! re-entrancy. It does NOT make the class safe for concurrent use: the
+//! internal passive timer is single-threaded, so a cross-thread
+//! response_success()/response_failure() would touch it outside the poll
+//! thread.
+//!
+//! To complete a request from another thread, post the response back to the
+//! poll thread and call response_success()/response_failure() there.
 template<typename _RequestObject, typename _ResponseObject, 
     typename _Mutex = mgpp::help::null_mutex>
 struct request_handler 

@@ -316,3 +316,36 @@ TEST_CASE("package_preproc - clear_recv_cache resets state for fresh packet", "[
     REQUIRE(ctx.received[0][1] == 'B');
     REQUIRE(ctx.received[0][2] == 'Z');
 }
+
+// ---------------------------------------------------------------------------
+// TC#14 - a cached packet is delivered while the same call carries new data:
+//         the new data must be queued, not dropped
+// ---------------------------------------------------------------------------
+TEST_CASE("package_preproc - new input is kept when a cached packet is delivered", "[package_preproc]")
+{
+    TestCtx ctx;
+    auto pp = make_pp(ctx);
+
+    // call1: packet 1 + packet 2 + the first byte of packet 3.
+    // Packet 1 is delivered; "03 C D 03" stays in the wait cache.
+    const char buf1[] = { '\x03', 'A', 'B', '\x03', 'C', 'D', '\x03' };
+    auto err = pp.raw_input(bv(buf1, mmint_t(sizeof(buf1))), k_now);
+    REQUIRE(err.ok());
+    REQUIRE(ctx.received.size() == 1);
+
+    // call2: the rest of packet 3 arrives. The cached path delivers packet 2;
+    // "E F" must be appended to the cache instead of being dropped.
+    const char buf2[] = { 'E', 'F' };
+    err = pp.raw_input(bv(buf2, mmint_t(sizeof(buf2))), k_now);
+    REQUIRE(err.ok());
+    REQUIRE(ctx.received.size() == 2);
+    REQUIRE(ctx.received[1][1] == 'C');
+    REQUIRE(ctx.received[1][2] == 'D');
+
+    // The kept bytes complete packet 3.
+    err = pp.poll(k_now);
+    REQUIRE(err.ok());
+    REQUIRE(ctx.received.size() == 3);
+    REQUIRE(ctx.received[2][1] == 'E');
+    REQUIRE(ctx.received[2][2] == 'F');
+}
