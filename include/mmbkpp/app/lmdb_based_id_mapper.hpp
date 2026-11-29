@@ -347,7 +347,7 @@ inline std::tuple<typename lmdb_based_id_mapper<_NumTy>::num_t, mgpp::err>
                     self_incr_index_ = stored;
                 }
 
-                if (self_incr_index_ == num_t(-1)) {
+                if (self_incr_index_ == std::numeric_limits<num_t>::max()) {
                     return mgpp::err{ MGEC__ERR, 
                         "lmdb_based_id_mapper self increment index exhausted" };
                 }

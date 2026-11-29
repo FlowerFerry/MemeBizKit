@@ -10,6 +10,7 @@
 #include <atomic>
 #include <thread>
 #include <cstdlib>
+#include <cstring>
 
 namespace fs = ghc::filesystem;
 
@@ -247,6 +248,47 @@ static fs::path make_temp_dir(const char* name)
     return p;
 }
 
+// Writes the persisted self-increment counter directly, so the near-limit
+// behaviour can be exercised without inserting billions of ids.
+static int seed_self_incr_counter(const fs::path& dir, int32_t value)
+{
+    const std::string env_path = (dir / "id_mapp" / "strnum.db").string();
+    MDB_env* env = nullptr;
+    int rc = mdb_env_create(&env);
+    if (rc == 0)
+        rc = mdb_env_set_mapsize(env, 10485760);
+    if (rc == 0)
+        rc = mdb_env_open(env, env_path.c_str(), MDB_CREATE | MDB_WRITEMAP, 0664);
+    if (rc == 0) {
+        MDB_txn* txn = nullptr;
+        rc = mdb_txn_begin(env, nullptr, 0, &txn);
+        if (rc == 0) {
+            MDB_dbi dbi = 0;
+            rc = mdb_dbi_open(txn, nullptr, 0, &dbi);
+            if (rc == 0) {
+                const char* name = "__INTERVAL__.SELF_INCR_INDEX";
+                const uint32_t uvalue = static_cast<uint32_t>(value);
+                uint8_t buf[sizeof(uvalue)] = {
+                    static_cast<uint8_t>(uvalue & 0xff),
+                    static_cast<uint8_t>((uvalue >> 8) & 0xff),
+                    static_cast<uint8_t>((uvalue >> 16) & 0xff),
+                    static_cast<uint8_t>((uvalue >> 24) & 0xff)
+                };
+                MDB_val key = { std::strlen(name), (void*)name };
+                MDB_val val = { sizeof(buf), buf };
+                rc = mdb_put(txn, dbi, &key, &val, 0);
+            }
+            if (rc == 0)
+                rc = mdb_txn_commit(txn);
+            else
+                mdb_txn_abort(txn);
+        }
+    }
+    if (env != nullptr)
+        mdb_env_close(env);
+    return rc;
+}
+
 TEST_CASE("lmdb_based_id_mapper - basic insert and get", "[lmdb_based_id_mapper]")
 {
     auto dir = make_temp_dir("basic");
@@ -442,4 +484,39 @@ TEST_CASE("lmdb_based_id_mapper - setters and getters", "[lmdb_based_id_mapper]"
     auto size = mapper.db_mapsize();
     REQUIRE(size == 1024 * 1024);
 
+}
+
+TEST_CASE("lmdb_based_id_mapper - signed counter exhaustion", "[lmdb_based_id_mapper]")
+{
+    auto dir = make_temp_dir("int32_exhaust");
+    temp_dir_guard dir_guard{ dir };
+
+    using mapper_t = mmbkpp::app::lmdb_based_id_mapper<int32_t>;
+
+    // Create the environment layout and the first mapping, then close the mapper.
+    {
+        mapper_t mapper;
+        mapper.set_dir_path(memepp::string_view{ dir.string().c_str(), static_cast<memepp::string_view::size_type>(dir.string().size()) });
+        auto [id, err] = mapper.insert_id(memepp::buffer_view{ memepp::string_view{ "seed", 4 } });
+        REQUIRE(err.ok());
+        REQUIRE(id == 1);
+    }
+
+    // Seed the persisted counter to INT_MAX - 1.
+    REQUIRE(seed_self_incr_counter(dir, 2147483646) == 0);
+
+    {
+        mapper_t mapper;
+        mapper.set_dir_path(memepp::string_view{ dir.string().c_str(), static_cast<memepp::string_view::size_type>(dir.string().size()) });
+
+        // INT_MAX itself is still a valid id.
+        auto [id1, err1] = mapper.insert_id(memepp::buffer_view{ memepp::string_view{ "n1", 2 } });
+        REQUIRE(err1.ok());
+        REQUIRE(id1 == 2147483647);
+
+        // The next one must fail instead of wrapping to INT_MIN.
+        auto [id2, err2] = mapper.insert_id(memepp::buffer_view{ memepp::string_view{ "n2", 2 } });
+        REQUIRE(!err2.ok());
+        REQUIRE(id2 == -1);
+    }
 }
