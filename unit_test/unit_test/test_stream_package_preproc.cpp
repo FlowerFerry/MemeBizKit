@@ -349,3 +349,66 @@ TEST_CASE("package_preproc - new input is kept when a cached packet is delivered
     REQUIRE(ctx.received[2][1] == 'E');
     REQUIRE(ctx.received[2][2] == 'F');
 }
+
+// ---------------------------------------------------------------------------
+// TC#15 – unconfigured instance reports INVAL instead of calling a null callback
+// ---------------------------------------------------------------------------
+TEST_CASE("package_preproc - missing callbacks return INVAL instead of crashing", "[package_preproc]")
+{
+    TestCtx ctx;
+    const char pkt[] = {'\x04', 'a', 'b', 'c'};
+
+    SECTION("only recv_cb set")
+    {
+        mmbkpp::stream::package_preproc pp(&ctx);
+        pp.set_recv_cb(&s_recv);
+
+        auto err = pp.raw_input(bv(pkt, mmint_t(sizeof(pkt))), k_now);
+
+        REQUIRE(!err.ok());
+        REQUIRE(err == mgpp::make_err_cond(MGEC__INVAL, mgpp::get_genrc_err_cat()));
+        REQUIRE(ctx.received.empty());
+    }
+
+    SECTION("no callback set at all")
+    {
+        mmbkpp::stream::package_preproc pp(&ctx);
+
+        auto err = pp.raw_input(bv(pkt, mmint_t(sizeof(pkt))), k_now);
+
+        REQUIRE(!err.ok());
+        REQUIRE(err == mgpp::make_err_cond(MGEC__INVAL, mgpp::get_genrc_err_cat()));
+        REQUIRE(ctx.received.empty());
+    }
+
+    SECTION("only recv_cb missing")
+    {
+        mmbkpp::stream::package_preproc pp(&ctx);
+        pp.set_calc_len_cb(&s_calc_len);
+        pp.set_checksum_succ_cb(&s_chksum);
+
+        auto err = pp.raw_input(bv(pkt, mmint_t(sizeof(pkt))), k_now);
+
+        REQUIRE(!err.ok());
+        REQUIRE(err == mgpp::make_err_cond(MGEC__INVAL, mgpp::get_genrc_err_cat()));
+        REQUIRE(ctx.received.empty());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TC#16 – contradictory limits are rejected instead of silently buffering
+// ---------------------------------------------------------------------------
+TEST_CASE("package_preproc - min_limit above max_limit returns INVAL", "[package_preproc]")
+{
+    TestCtx ctx;
+    auto pp = make_pp(ctx);
+    pp.set_min_limit_package_size(64);
+    pp.set_max_limit_package_size(8);
+
+    const char pkt[] = {'\x04', 'a', 'b', 'c'};
+    auto err = pp.raw_input(bv(pkt, mmint_t(sizeof(pkt))), k_now);
+
+    REQUIRE(!err.ok());
+    REQUIRE(err == mgpp::make_err_cond(MGEC__INVAL, mgpp::get_genrc_err_cat()));
+    REQUIRE(ctx.received.empty());
+}

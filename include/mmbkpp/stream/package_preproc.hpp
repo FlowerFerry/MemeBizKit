@@ -119,6 +119,16 @@ namespace stream {
 
     inline mgpp::err package_preproc::raw_input(const memepp::buffer_view& _buf, mgu_timestamp_t _now)
     {
+        // The three callbacks below are invoked without further checks, so a
+        // missing one would jump through a null pointer. Validate once per
+        // call instead of at every call site; a configured instance pays four
+        // predictable comparisons per call and nothing inside the scan loops.
+        if (recv_cb_ == nullptr || calc_len_cb_ == nullptr || chksum_succ_cb_ == nullptr)
+            return mgpp::err{ MGEC__INVAL, "package_preproc callback not set" };
+
+        if (min_limit_package_size_ > max_limit_package_size_)
+            return mgpp::err{ MGEC__INVAL, "package_preproc min_limit exceeds max_limit" };
+
         if (!recv_wait_cache_.empty()) {
             mmint_t offset = 0;
             auto err = raw_input_part(recv_wait_cache_, _now, &offset);
