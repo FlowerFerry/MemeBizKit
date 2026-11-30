@@ -1,5 +1,6 @@
 #include <catch2/catch.hpp>
 #include <mmbkpp/strg/sqlite3_hdl.hpp>
+#include <mmbkpp/app/lmdb_env.hpp>
 #include <mmbkpp/app/lmdb_based_id_mapper.hpp>
 
 #include <ghc/filesystem.hpp>
@@ -234,6 +235,73 @@ TEST_CASE("sqlite3_hdl - userdata accessor", "[sqlite3_hdl]")
     
     hdl.reset();
     fs::remove(db_path);
+}
+
+// ============================================================================
+// sqlite3_hdl move semantics
+// ============================================================================
+//
+// Both types own a raw C handle and close it in the destructor, so the move
+// operations must hand the handle over instead of copying the pointer. The
+// move constructor empties the source; move assignment swaps the two objects'
+// state, so each handle keeps exactly one owner but the moved-from object is
+// not empty (it keeps whatever the destination used to own).
+
+TEST_CASE("sqlite3_hdl - move constructor transfers ownership", "[sqlite3_hdl]")
+{
+    auto db_path = make_temp_db("move_ctor");
+
+    sqlite3* raw = nullptr;
+    int rc = sqlite3_open(db_path.string().c_str(), &raw);
+    REQUIRE(rc == SQLITE_OK);
+
+    std::shared_ptr<void> userdata = std::make_shared<int>(7);
+
+    {
+        auto src = mmbkpp::strg::sqlite3_hdl::take(raw);
+        src->set_userdata(userdata);
+        REQUIRE(src->native() == raw);
+
+        mmbkpp::strg::sqlite3_hdl dst = std::move(*src);
+
+        // The handle and its userdata travel together, and the source is emptied.
+        REQUIRE(dst.native() == raw);
+        REQUIRE(dst.userdata().get() == userdata.get());
+        REQUIRE(src->native() == nullptr);
+        REQUIRE(src->userdata().get() == nullptr);
+    }
+
+    fs::remove(db_path);
+}
+
+TEST_CASE("sqlite3_hdl - move assignment swaps ownership", "[sqlite3_hdl]")
+{
+    auto path_a = make_temp_db("move_assign_a");
+    auto path_b = make_temp_db("move_assign_b");
+
+    sqlite3* raw_a = nullptr;
+    sqlite3* raw_b = nullptr;
+    REQUIRE(sqlite3_open(path_a.string().c_str(), &raw_a) == SQLITE_OK);
+    REQUIRE(sqlite3_open(path_b.string().c_str(), &raw_b) == SQLITE_OK);
+    REQUIRE(raw_a != raw_b);
+
+    {
+        auto lhs = mmbkpp::strg::sqlite3_hdl::take(raw_a);
+        auto rhs = mmbkpp::strg::sqlite3_hdl::take(raw_b);
+        REQUIRE(lhs->native() == raw_a);
+        REQUIRE(rhs->native() == raw_b);
+
+        *lhs = std::move(*rhs);
+
+        // The destination takes the source's handle; the source keeps the handle
+        // the destination used to own, so nothing is closed or leaked here.
+        REQUIRE(lhs->native() == raw_b);
+        REQUIRE(rhs->native() == raw_a);
+        REQUIRE(lhs->native() != rhs->native());
+    }
+
+    fs::remove(path_a);
+    fs::remove(path_b);
 }
 
 // ============================================================================
@@ -552,3 +620,59 @@ TEST_CASE("lmdb_based_id_mapper - numstr commit failure rolls back strnum", "[lm
     }
 }
 #endif
+
+// ============================================================================
+// lmdb_env move semantics
+// ============================================================================
+
+TEST_CASE("lmdb_env - move constructor transfers ownership", "[lmdb_env]")
+{
+    auto dir = make_temp_dir("env_move_ctor");
+    temp_dir_guard dir_guard{ dir };
+
+    MDB_env* raw = nullptr;
+    REQUIRE(mdb_env_create(&raw) == 0);
+    REQUIRE(mdb_env_set_mapsize(raw, 1048576) == 0);
+    REQUIRE(mdb_env_open(raw, dir.string().c_str(), MDB_CREATE, 0664) == 0);
+
+    {
+        mmbkpp::app::lmdb_env src(raw);
+        REQUIRE(src.native_handle() == raw);
+
+        mmbkpp::app::lmdb_env dst = std::move(src);
+
+        REQUIRE(dst.native_handle() == raw);
+        REQUIRE(src.native_handle() == nullptr);
+    }
+}
+
+TEST_CASE("lmdb_env - move assignment swaps handles", "[lmdb_env]")
+{
+    auto dir_a = make_temp_dir("env_move_assign_a");
+    auto dir_b = make_temp_dir("env_move_assign_b");
+    temp_dir_guard guard_a{ dir_a };
+    temp_dir_guard guard_b{ dir_b };
+
+    MDB_env* raw_a = nullptr;
+    MDB_env* raw_b = nullptr;
+    REQUIRE(mdb_env_create(&raw_a) == 0);
+    REQUIRE(mdb_env_create(&raw_b) == 0);
+    REQUIRE(mdb_env_set_mapsize(raw_a, 1048576) == 0);
+    REQUIRE(mdb_env_set_mapsize(raw_b, 1048576) == 0);
+    REQUIRE(mdb_env_open(raw_a, dir_a.string().c_str(), MDB_CREATE, 0664) == 0);
+    REQUIRE(mdb_env_open(raw_b, dir_b.string().c_str(), MDB_CREATE, 0664) == 0);
+
+    {
+        mmbkpp::app::lmdb_env lhs(raw_a);
+        mmbkpp::app::lmdb_env rhs(raw_b);
+        REQUIRE(lhs.native_handle() == raw_a);
+        REQUIRE(rhs.native_handle() == raw_b);
+
+        lhs = std::move(rhs);
+
+        // Same swap semantics as sqlite3_hdl: one owner per env either way.
+        REQUIRE(lhs.native_handle() == raw_b);
+        REQUIRE(rhs.native_handle() == raw_a);
+        REQUIRE(lhs.native_handle() != rhs.native_handle());
+    }
+}

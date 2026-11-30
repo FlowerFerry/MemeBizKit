@@ -15,6 +15,7 @@
 #include <chrono>
 #include <type_traits>
 #include <functional>
+#include <utility>
 
 namespace outcome = OUTCOME_V2_NAMESPACE;
 
@@ -29,9 +30,31 @@ struct sqlite3_hdl
 
     sqlite3_hdl() = delete;
     sqlite3_hdl(const sqlite3_hdl&) = delete;
-    sqlite3_hdl(sqlite3_hdl&&) = default;
+    sqlite3_hdl(sqlite3_hdl&& _other) noexcept
+        : hdl_(_other.hdl_)
+        , on_close_(_other.on_close_)
+        , on_preclose_(_other.on_preclose_)
+        , userdata_(std::move(_other.userdata_))
+    {
+        _other.hdl_ = nullptr;
+        _other.on_close_ = nullptr;
+        _other.on_preclose_ = nullptr;
+        _other.userdata_.reset();
+    }
     sqlite3_hdl& operator=(const sqlite3_hdl&) = delete;
-    sqlite3_hdl& operator=(sqlite3_hdl&&) = default;
+    // Move assignment swaps the two objects' state: the destination takes the
+    // source's handle, and the source ends up owning whatever the destination
+    // used to hold, which the source's destructor then releases. A handle keeps
+    // exactly one owner either way, but a moved-from object is NOT an empty
+    // shell: its native() stays non-null until that object is destroyed.
+    sqlite3_hdl& operator=(sqlite3_hdl&& _other) noexcept
+    {
+        std::swap(hdl_, _other.hdl_);
+        std::swap(on_close_, _other.on_close_);
+        std::swap(on_preclose_, _other.on_preclose_);
+        userdata_.swap(_other.userdata_);
+        return *this;
+    }
 
     ~sqlite3_hdl() noexcept
     {

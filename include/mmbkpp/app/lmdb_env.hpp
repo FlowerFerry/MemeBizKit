@@ -9,6 +9,7 @@
 #include <megopp/util/scope_cleanup.h>
 
 #include <memory>
+#include <utility>
 
 namespace mmbkpp::app {
     
@@ -21,8 +22,12 @@ namespace mmbkpp::app {
         {}
 
         lmdb_env(const lmdb_env&) = delete;
-        lmdb_env(lmdb_env&&) = default;
-        
+        inline lmdb_env(lmdb_env&& _other) noexcept
+            : _obj(_other._obj)
+        {
+            _other._obj = nullptr;
+        }
+
         inline ~lmdb_env()
         {
             if (MEGO_SYMBOL__LIKELY(_obj != NULL))
@@ -32,8 +37,15 @@ namespace mmbkpp::app {
         }
 
         lmdb_env& operator=(const lmdb_env&) = delete;
-        lmdb_env& operator=(lmdb_env&&) = default;
-        
+        // Move assignment swaps the two handles: the destination takes the
+        // source's env, and the source ends up owning the env the destination
+        // used to hold, which it closes when it is destroyed.
+        inline lmdb_env& operator=(lmdb_env&& _other) noexcept
+        {
+            std::swap(_obj, _other._obj);
+            return *this;
+        }
+
         template<typename _Fn>
         mgpp::err do_read (_Fn&& _fn);
 
