@@ -2,6 +2,7 @@
 #include <mmbkpp/strg/sqlite3_hdl.hpp>
 #include <mmbkpp/app/lmdb_env.hpp>
 #include <mmbkpp/app/lmdb_based_id_mapper.hpp>
+#include <mmbkpp/app/lmdb_group.hpp>
 
 #include <ghc/filesystem.hpp>
 #include <memepp/string.hpp>
@@ -993,5 +994,346 @@ TEST_CASE("lmdb_env - move assignment swaps handles", "[lmdb_env]")
         REQUIRE(lhs.native_handle() == raw_b);
         REQUIRE(rhs.native_handle() == raw_a);
         REQUIRE(lhs.native_handle() != rhs.native_handle());
+    }
+}
+
+// ============================================================================
+// lmdb_group tests
+// ============================================================================
+
+static uint32_t group_fnv1a(const std::string& s)
+{
+    uint32_t hash = 0x811C9DC5u;
+    for (unsigned char c : s) {
+        hash ^= c;
+        hash *= 0x01000193u;
+    }
+    return hash;
+}
+
+// lmdb_group has a fixed shard count of 10 and routes on fnv1a(key) % 10.
+static std::string key_for_shard(int shard, const char* prefix)
+{
+    for (int i = 0; i < 10000; ++i) {
+        std::string k = std::string(prefix) + std::to_string(i);
+        if (static_cast<int>(group_fnv1a(k) % 10u) == shard)
+            return k;
+    }
+    return std::string();
+}
+
+TEST_CASE("lmdb_group - writes and reads back across shards", "[lmdb_group]")
+{
+    auto dir = make_temp_dir("group_rw");
+    temp_dir_guard dir_guard{ dir };
+
+    const std::string k0 = key_for_shard(0, "grp-a-");
+    const std::string k1 = key_for_shard(1, "grp-b-");
+    REQUIRE(!k0.empty());
+    REQUIRE(!k1.empty());
+
+    const std::string v0 = "value-zero";
+    const std::string v1 = "value-one";
+
+    mmbkpp::app::lmdb_group group;
+    group.set_dir_path(memepp::string_view{ dir.string().c_str(), static_cast<memepp::string_view::size_type>(dir.string().size()) });
+
+    std::unordered_map<memepp::buffer_view, memepp::buffer_view> kvs;
+    kvs.insert(std::make_pair(id_bv(k0.c_str()), id_bv(v0.c_str())));
+    kvs.insert(std::make_pair(id_bv(k1.c_str()), id_bv(v1.c_str())));
+
+    auto [ec, msg] = group.set_values(kvs);
+    REQUIRE(ec == 0);
+
+    memepp::buffer out0;
+    auto [ec0, msg0] = group.get_value(id_bv(k0.c_str()), out0);
+    REQUIRE(ec0 == 0);
+    REQUIRE(out0.size() == v0.size());
+    REQUIRE(std::memcmp(out0.data(), v0.data(), v0.size()) == 0);
+
+    memepp::buffer out1;
+    auto [ec1, msg1] = group.get_value(id_bv(k1.c_str()), out1);
+    REQUIRE(ec1 == 0);
+    REQUIRE(out1.size() == v1.size());
+    REQUIRE(std::memcmp(out1.data(), v1.data(), v1.size()) == 0);
+}
+
+TEST_CASE("lmdb_group - env that cannot be opened leaves nothing behind", "[lmdb_group]")
+{
+    auto dir = make_temp_dir("group_noenv");
+    temp_dir_guard dir_guard{ dir };
+
+    const std::string k_lo = key_for_shard(0, "grp-lo-");
+    const std::string k_hi = key_for_shard(9, "grp-hi-");
+    REQUIRE(!k_lo.empty());
+    REQUIRE(!k_hi.empty());
+
+    // shard 9's environment path is a plain file, so it can never be opened
+    {
+        std::ofstream f((dir / "lt.9.db").string().c_str());
+        f << "not a directory";
+    }
+
+    mmbkpp::app::lmdb_group group;
+    group.set_dir_path(memepp::string_view{ dir.string().c_str(), static_cast<memepp::string_view::size_type>(dir.string().size()) });
+
+    std::unordered_map<memepp::buffer_view, memepp::buffer_view> kvs;
+    kvs.insert(std::make_pair(id_bv(k_lo.c_str()), id_bv("lo")));
+    kvs.insert(std::make_pair(id_bv(k_hi.c_str()), id_bv("hi")));
+
+    auto [ec, msg] = group.set_values(kvs);
+    REQUIRE(ec != 0);
+
+    // every environment is opened before the first commit, so shard 0 stayed
+    // untouched even though its key sorts before the broken shard
+    memepp::buffer out;
+    auto [ec_lo, msg_lo] = group.get_value(id_bv(k_lo.c_str()), out);
+    REQUIRE(ec_lo != 0);
+
+    const std::string text = msg.c_str();
+    REQUIRE(text.find("shard 9") != std::string::npos);
+}
+
+TEST_CASE("lmdb_group - a write failure names the shard and keeps earlier shards", "[lmdb_group]")
+{
+    auto dir = make_temp_dir("group_mapfull");
+    temp_dir_guard dir_guard{ dir };
+
+    const std::string k0 = key_for_shard(0, "grp-f0-");
+    const std::string k1 = key_for_shard(1, "grp-f1-");
+    REQUIRE(!k0.empty());
+    REQUIRE(!k1.empty());
+
+    mmbkpp::app::lmdb_group group;
+    group.set_dir_path(memepp::string_view{ dir.string().c_str(), static_cast<memepp::string_view::size_type>(dir.string().size()) });
+    group.set_db_mapsize(16384);
+
+    const std::string small = "ok";
+    const std::string big(64 * 1024, 'x');   // does not fit into a 16 KiB map
+
+    std::unordered_map<memepp::buffer_view, memepp::buffer_view> kvs;
+    kvs.insert(std::make_pair(id_bv(k0.c_str()), id_bv(small.c_str())));
+    kvs.insert(std::make_pair(id_bv(k1.c_str()), id_bv(big.c_str())));
+
+    auto [ec, msg] = group.set_values(kvs);
+    REQUIRE(ec != 0);
+
+    const std::string text = msg.c_str();
+    REQUIRE(text.find("shard 1") != std::string::npos);
+    REQUIRE(text.find("already committed") != std::string::npos);
+
+    // documented behaviour: shards below the failing one are already on disk
+    memepp::buffer out;
+    auto [ec0, msg0] = group.get_value(id_bv(k0.c_str()), out);
+    REQUIRE(ec0 == 0);
+    REQUIRE(out.size() == small.size());
+
+    memepp::buffer out1;
+    auto [ec1, msg1] = group.get_value(id_bv(k1.c_str()), out1);
+    REQUIRE(ec1 != 0);
+}
+
+static memepp::buffer_view bv_of(const std::string& s)
+{
+    return memepp::buffer_view{ memepp::string_view{ s.c_str(),
+        static_cast<memepp::string_view::size_type>(s.size()) } };
+}
+
+TEST_CASE("lmdb_group - an empty batch creates no environment", "[lmdb_group]")
+{
+    auto dir = make_temp_dir("group_empty");
+    temp_dir_guard dir_guard{ dir };
+
+    mmbkpp::app::lmdb_group group;
+    group.set_dir_path(memepp::string_view{ dir.string().c_str(), static_cast<memepp::string_view::size_type>(dir.string().size()) });
+
+    std::unordered_map<memepp::buffer_view, memepp::buffer_view> kvs;
+
+    auto [ec, msg] = group.set_values(kvs);
+    REQUIRE(ec == 0);
+
+    // nothing to write means no shard environment is opened or created
+    REQUIRE(!fs::exists(dir / "lt.0.db"));
+    REQUIRE(!fs::exists(dir / "lt.5.db"));
+    REQUIRE(!fs::exists(dir / "lt.9.db"));
+}
+
+TEST_CASE("lmdb_group - a batch touching every shard round-trips", "[lmdb_group]")
+{
+    auto dir = make_temp_dir("group_all");
+    temp_dir_guard dir_guard{ dir };
+
+    std::vector<std::string> keys;
+    std::vector<std::string> vals;
+    for (int shard = 0; shard < 10; ++shard) {
+        const std::string k = key_for_shard(shard, "grp-all-");
+        REQUIRE(!k.empty());
+        keys.push_back(k);
+        vals.push_back("shard-" + std::to_string(shard));
+    }
+
+    mmbkpp::app::lmdb_group group;
+    group.set_dir_path(memepp::string_view{ dir.string().c_str(), static_cast<memepp::string_view::size_type>(dir.string().size()) });
+
+    std::unordered_map<memepp::buffer_view, memepp::buffer_view> kvs;
+    for (size_t i = 0; i < keys.size(); ++i)
+        kvs.insert(std::make_pair(bv_of(keys[i]), bv_of(vals[i])));
+
+    auto [ec, msg] = group.set_values(kvs);
+    REQUIRE(ec == 0);
+
+    for (int shard = 0; shard < 10; ++shard) {
+        INFO("shard " << shard);
+        REQUIRE(fs::exists(dir / ("lt." + std::to_string(shard) + ".db")));
+    }
+
+    std::vector<memepp::buffer_view> read_keys;
+    for (const auto& k : keys)
+        read_keys.push_back(bv_of(k));
+
+    std::vector<memepp::buffer> outs;
+    auto [ec2, msg2] = group.get_values(read_keys, outs);
+    REQUIRE(ec2 == 0);
+    REQUIRE(outs.size() == vals.size());
+    for (size_t i = 0; i < vals.size(); ++i) {
+        INFO("key " << keys[i]);
+        REQUIRE(outs[i].size() == vals[i].size());
+        REQUIRE(std::memcmp(outs[i].data(), vals[i].data(), vals[i].size()) == 0);
+    }
+}
+
+TEST_CASE("lmdb_group - binary keys and values round-trip", "[lmdb_group]")
+{
+    auto dir = make_temp_dir("group_binary");
+    temp_dir_guard dir_guard{ dir };
+
+    const std::string key("grp\0bin", 7);
+    const std::string val("va\0lue", 6);
+
+    mmbkpp::app::lmdb_group group;
+    group.set_dir_path(memepp::string_view{ dir.string().c_str(), static_cast<memepp::string_view::size_type>(dir.string().size()) });
+
+    std::unordered_map<memepp::buffer_view, memepp::buffer_view> kvs;
+    kvs.insert(std::make_pair(bv_of(key), bv_of(val)));
+
+    auto [ec, msg] = group.set_values(kvs);
+    REQUIRE(ec == 0);
+
+    memepp::buffer out;
+    auto [ec1, msg1] = group.get_value(bv_of(key), out);
+    REQUIRE(ec1 == 0);
+    REQUIRE(out.size() == val.size());
+    REQUIRE(std::memcmp(out.data(), val.data(), val.size()) == 0);
+
+    // a prefix of the key is a different key, so it must not match
+    const memepp::buffer_view prefix{ memepp::string_view{ key.c_str(), 3 } };
+    memepp::buffer out_prefix;
+    auto [ec2, msg2] = group.get_value(prefix, out_prefix);
+    REQUIRE(ec2 != 0);
+}
+
+TEST_CASE("lmdb_group - overwriting a key keeps the latest value", "[lmdb_group]")
+{
+    auto dir = make_temp_dir("group_overwrite");
+    temp_dir_guard dir_guard{ dir };
+
+    const std::string key = key_for_shard(4, "grp-ow-");
+    REQUIRE(!key.empty());
+
+    mmbkpp::app::lmdb_group group;
+    group.set_dir_path(memepp::string_view{ dir.string().c_str(), static_cast<memepp::string_view::size_type>(dir.string().size()) });
+
+    {
+        const std::string first = "first";
+        std::unordered_map<memepp::buffer_view, memepp::buffer_view> kvs;
+        kvs.insert(std::make_pair(bv_of(key), bv_of(first)));
+        auto [ec, msg] = group.set_values(kvs);
+        REQUIRE(ec == 0);
+    }
+
+    {
+        const std::string second = "second";
+        std::unordered_map<memepp::buffer_view, memepp::buffer_view> kvs;
+        kvs.insert(std::make_pair(bv_of(key), bv_of(second)));
+        auto [ec, msg] = group.set_values(kvs);
+        REQUIRE(ec == 0);
+    }
+
+    const std::string expect = "second";
+    memepp::buffer out;
+    auto [ec, msg] = group.get_value(bv_of(key), out);
+    REQUIRE(ec == 0);
+    REQUIRE(out.size() == expect.size());
+    REQUIRE(std::memcmp(out.data(), expect.data(), expect.size()) == 0);
+}
+
+TEST_CASE("lmdb_group - a broken middle shard leaves its neighbours untouched", "[lmdb_group]")
+{
+    auto dir = make_temp_dir("group_middle");
+    temp_dir_guard dir_guard{ dir };
+
+    const std::string k3 = key_for_shard(3, "grp-m3-");
+    const std::string k5 = key_for_shard(5, "grp-m5-");
+    const std::string k7 = key_for_shard(7, "grp-m7-");
+    REQUIRE(!k3.empty());
+    REQUIRE(!k5.empty());
+    REQUIRE(!k7.empty());
+
+    {
+        std::ofstream f((dir / "lt.5.db").string().c_str());
+        f << "not a directory";
+    }
+
+    mmbkpp::app::lmdb_group group;
+    group.set_dir_path(memepp::string_view{ dir.string().c_str(), static_cast<memepp::string_view::size_type>(dir.string().size()) });
+
+    std::unordered_map<memepp::buffer_view, memepp::buffer_view> kvs;
+    kvs.insert(std::make_pair(bv_of(k3), bv_of("three")));
+    kvs.insert(std::make_pair(bv_of(k5), bv_of("five")));
+    kvs.insert(std::make_pair(bv_of(k7), bv_of("seven")));
+
+    auto [ec, msg] = group.set_values(kvs);
+    REQUIRE(ec != 0);
+
+    // shard 3 sorts below the broken one and shard 7 is never reached: neither
+    // may hold data, because every environment is opened before the first write
+    for (const std::string* k : { &k3, &k5, &k7 }) {
+        INFO("key " << *k);
+        memepp::buffer out;
+        auto [e, m] = group.get_value(bv_of(*k), out);
+        REQUIRE(e != 0);
+    }
+
+    REQUIRE(std::string(msg.c_str()).find("shard 5") != std::string::npos);
+}
+
+TEST_CASE("lmdb_group - data written by one instance is read by the next", "[lmdb_group]")
+{
+    auto dir = make_temp_dir("group_persist");
+    temp_dir_guard dir_guard{ dir };
+
+    const std::string key = key_for_shard(2, "grp-p-");
+    const std::string val = "persisted";
+    REQUIRE(!key.empty());
+
+    {
+        mmbkpp::app::lmdb_group group;
+        group.set_dir_path(memepp::string_view{ dir.string().c_str(), static_cast<memepp::string_view::size_type>(dir.string().size()) });
+
+        std::unordered_map<memepp::buffer_view, memepp::buffer_view> kvs;
+        kvs.insert(std::make_pair(bv_of(key), bv_of(val)));
+        auto [ec, msg] = group.set_values(kvs);
+        REQUIRE(ec == 0);
+    }
+
+    {
+        mmbkpp::app::lmdb_group group;
+        group.set_dir_path(memepp::string_view{ dir.string().c_str(), static_cast<memepp::string_view::size_type>(dir.string().size()) });
+
+        memepp::buffer out;
+        auto [ec, msg] = group.get_value(bv_of(key), out);
+        REQUIRE(ec == 0);
+        REQUIRE(out.size() == val.size());
+        REQUIRE(std::memcmp(out.data(), val.data(), val.size()) == 0);
     }
 }

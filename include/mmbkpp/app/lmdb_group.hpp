@@ -42,6 +42,12 @@ namespace mmbkpp::app {
             const memepp::buffer_view& _key,
             memepp::buffer& _value) const;
 
+        //! Writes the batch, shard by shard.
+        //! NOT atomic across shards: every shard is its own LMDB environment and
+        //! LMDB cannot commit across environments. Shards are committed in
+        //! ascending index order, so when shard N fails, the shards below N are
+        //! already on disk and stay there. The returned message names the shard
+        //! that failed.
         std::tuple<int, memepp::string> set_values(
             std::unordered_map<memepp::buffer_view, memepp::buffer_view>& _kvs) const;
         
@@ -154,6 +160,23 @@ namespace mmbkpp::app {
             diversion_kvs[db_index].insert(it);
         }
 
+        // Open (and create) every environment this batch needs before the first
+        // commit, so a shard that cannot be opened cannot be found after half of
+        // the batch is already on disk.
+        std::vector<lmdb_env_ptr> shard_envs(size_t(db_count_), nullptr);
+        for (auto index = 0; index < db_count_; ++index) {
+            if (diversion_kvs[index].empty()) {
+                continue;
+            }
+
+            int ec = 0;
+            std::tie(ec, shard_envs[index]) = __get_env(index);
+            if (MEGO_SYMBOL__UNLIKELY(ec != 0)) {
+                return std::make_tuple(ec, memepp::c_format(256,
+                    "get env failed on shard %d", index));
+            }
+        }
+
         for (auto index = 0; index < db_count_; ++index) {
             auto& kvs = diversion_kvs[index];
             if (kvs.empty()) {
@@ -161,16 +184,14 @@ namespace mmbkpp::app {
             }
 
             int ec = 0;
-            lmdb_env_ptr env = nullptr;
-            std::tie(ec, env) = __get_env(index);
-            if (MEGO_SYMBOL__UNLIKELY(ec != 0)) {
-                return std::make_tuple(ec, "get env failed");
-            }
+            lmdb_env_ptr env = shard_envs[index];
 
             ::MDB_txn* txn = nullptr;
             ec = ::mdb_txn_begin(env->native_handle(), nullptr, 0, &txn);
             if (MEGO_SYMBOL__UNLIKELY(ec != 0)) {
-                return std::make_tuple(ec, "mdb_txn_begin failed");
+                return std::make_tuple(ec, memepp::c_format(256,
+                    "mdb_txn_begin failed on shard %d (shards below it are already committed)",
+                    index));
             }
             auto txn_cleanup = megopp::util::scope_cleanup__create([&] {
                 ::mdb_txn_abort(txn);
@@ -179,7 +200,9 @@ namespace mmbkpp::app {
             ::MDB_dbi dbi = 0;
             ec = ::mdb_dbi_open(txn, nullptr, 0, &dbi);
             if (MEGO_SYMBOL__UNLIKELY(ec != 0)) {
-                return std::make_tuple(ec, "mdb_dbi_open failed");
+                return std::make_tuple(ec, memepp::c_format(256,
+                    "mdb_dbi_open failed on shard %d (shards below it are already committed)",
+                    index));
             }
             MEGOPP_UTIL__ON_SCOPE_CLEANUP([&] {
                 ::mdb_dbi_close(env->native_handle(), dbi);
@@ -190,20 +213,23 @@ namespace mmbkpp::app {
                 ::MDB_val val = { static_cast<size_t>(it.second.size()), const_cast<uint8_t*>(it.second.data()) };
                 ec = ::mdb_put(txn, dbi, &key, &val, 0);
                 if (MEGO_SYMBOL__UNLIKELY(ec != 0)) {
-                    return std::make_tuple(ec, "mdb_put failed");
+                    return std::make_tuple(ec, memepp::c_format(256,
+                        "mdb_put failed on shard %d (shards below it are already committed)",
+                        index));
                 }
             }
 
             ec = ::mdb_txn_commit(txn);
             if (MEGO_SYMBOL__UNLIKELY(ec != 0)) {
-                return std::make_tuple(ec, "mdb_txn_commit failed");
+                return std::make_tuple(ec, memepp::c_format(256,
+                    "mdb_txn_commit failed on shard %d (shards below it are already committed)",
+                    index));
             }
-            
-            txn_cleanup.cancel();
 
-#if MG_OS__WIN_AVAIL
-            Sleep(1);
-#endif
+            txn_cleanup.cancel();
+            // No post-commit sleep here: mdb_txn_commit is synchronous, and
+            // Sleep(1) costs ~15.6 ms per shard on Windows because of the
+            // default timer granularity.
         }
 
         return std::make_tuple(0, "");
