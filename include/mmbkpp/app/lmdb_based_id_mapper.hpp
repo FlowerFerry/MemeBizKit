@@ -19,6 +19,7 @@
 #include <memory>
 #include <functional>
 #include <atomic>
+#include <cstring>
 
 namespace mmbkpp { namespace app {
 
@@ -49,7 +50,16 @@ public:
     std::tuple<memepp::string, mgpp::err> get_id(const num_t& _id) const;
     std::tuple<num_t, mgpp::err> get_id(const memepp::buffer_view& _id) const;
 
+    //! Registers `_str_id` -> `_num_id`.
+    //! Re-registering the same pair is a no-op. If the string is already mapped
+    //! to another num, or `_num_id` already belongs to another string, nothing
+    //! is written and MGEC__EXIST is returned: remove the old mapping first.
     mgpp::err insert_id(const memepp::buffer_view& _str_id, const num_t& _num_id);
+
+    //! Returns the num of `_id`, allocating one on first use.
+    //! The stored mapping is the single source of truth: registering the same
+    //! string again returns the num that is already there instead of allocating
+    //! a second one.
     std::tuple<num_t, mgpp::err> insert_id(const memepp::buffer_view& _id);
 
     mgpp::err remove_id(const memepp::buffer_view& _str_id, const num_t& _num_id);
@@ -67,6 +77,19 @@ private:
     std::tuple<lmdb_env_ptr, mgpp::err> __get_strnum_env() const;
     std::tuple<lmdb_env_ptr, mgpp::err> __get_numstr_env() const;
     mgpp::err __open_envs() const;
+
+    //! Decodes the little-endian num stored on the num side of both tables.
+    //! Shorter values are zero extended, longer ones keep their low bytes.
+    static num_t __decode_num(const void* _data, size_t _size) noexcept
+    {
+        num_t value = 0;
+        const auto* bytes = static_cast<const uint8_t*>(_data);
+        const size_t n = (_size < sizeof(num_t)) ? _size : sizeof(num_t);
+        for (size_t i = 0; i < n; ++i) {
+            value |= static_cast<num_t>(bytes[i]) << (i * 8);
+        }
+        return value;
+    }
 
     mutable std::mutex mtx_;
     memepp::string dir_path_;
@@ -210,9 +233,26 @@ inline mgpp::err lmdb_based_id_mapper<_NumTy>::insert_id(const memepp::buffer_vi
     ::MDB_txn* strnum_txn = nullptr;
     ::MDB_dbi  strnum_dbi = 0;
     err = strnum_env->do_write_begin(strnum_txn, strnum_dbi,
-        [&strnum_env, &strnum_key, &strnum_val](::MDB_env* _env, ::MDB_txn* _txn, ::MDB_dbi _dbi) -> mgpp::err 
+        [&strnum_key, &strnum_val, &_num_id](::MDB_env* _env, ::MDB_txn* _txn, ::MDB_dbi _dbi) -> mgpp::err 
         {
-            int ec = ::mdb_put(_txn, _dbi, &strnum_key, &strnum_val, 0);
+            // The string may already be mapped. Storing the same pair again is a
+            // no-op; storing a different num would leave numstr[old] behind, so
+            // it is refused instead of silently rebinding the string.
+            ::MDB_val old_val = { 0, nullptr };
+            int ec = ::mdb_get(_txn, _dbi, &strnum_key, &old_val);
+            if (ec == 0) {
+                if (__decode_num(old_val.mv_data, old_val.mv_size) == _num_id) {
+                    return mgpp::err::make_ok();
+                }
+                return mgpp::err{ MGEC__EXIST, 
+                    "lmdb_based_id_mapper string already mapped to another num" };
+            }
+            if (MEGO_SYMBOL__UNLIKELY(ec != MDB_NOTFOUND)) {
+                return mgpp::err{ MGEC__ERR, 
+                    "failed to get lmdb value for lmdb_based_id_mapper" };
+            }
+
+            ec = ::mdb_put(_txn, _dbi, &strnum_key, &strnum_val, 0);
             if (MEGO_SYMBOL__UNLIKELY(ec != 0)) {
                 return mgpp::err{ MGEC__ERR, 
                     "failed to put lmdb value for lmdb_based_id_mapper" };
@@ -239,9 +279,24 @@ inline mgpp::err lmdb_based_id_mapper<_NumTy>::insert_id(const memepp::buffer_vi
     ::MDB_txn* numstr_txn = nullptr;
     ::MDB_dbi  numstr_dbi = 0;
     err = numstr_env->do_write_begin(numstr_txn, numstr_dbi,
-        [&numstr_env, &numstr_key, &numstr_val](::MDB_env* _env, ::MDB_txn* _txn, ::MDB_dbi _dbi) -> mgpp::err 
+        [&numstr_key, &numstr_val](::MDB_env* _env, ::MDB_txn* _txn, ::MDB_dbi _dbi) -> mgpp::err 
         {
-            int ec = ::mdb_put(_txn, _dbi, &numstr_key, &numstr_val, 0);
+            // A num that already belongs to another string must not be taken
+            // over: the strnum record of that string would point at this num.
+            ::MDB_val old_val = { 0, nullptr };
+            int ec = ::mdb_get(_txn, _dbi, &numstr_key, &old_val);
+            if (ec == 0
+                && (old_val.mv_size != numstr_val.mv_size
+                    || ::memcmp(old_val.mv_data, numstr_val.mv_data, numstr_val.mv_size) != 0)) {
+                return mgpp::err{ MGEC__EXIST, 
+                    "lmdb_based_id_mapper num already mapped to another string" };
+            }
+            if (MEGO_SYMBOL__UNLIKELY(ec != 0 && ec != MDB_NOTFOUND)) {
+                return mgpp::err{ MGEC__ERR, 
+                    "failed to get lmdb value for lmdb_based_id_mapper" };
+            }
+
+            ec = ::mdb_put(_txn, _dbi, &numstr_key, &numstr_val, 0);
             if (MEGO_SYMBOL__UNLIKELY(ec != 0)) {
                 return mgpp::err{ MGEC__ERR, 
                     "failed to put lmdb value for lmdb_based_id_mapper" };
@@ -318,6 +373,8 @@ inline std::tuple<typename lmdb_based_id_mapper<_NumTy>::num_t, mgpp::err>
     }
 
     num_t num_id = -1;
+    bool found_existing = false;
+    num_t existing_num = num_t(-1);
     uint8_t strnum_buf[sizeof(num_id)] = { 0 };
     ::MDB_val strnum_key = { 0 };
     ::MDB_val strnum_val = { 0 };
@@ -327,6 +384,21 @@ inline std::tuple<typename lmdb_based_id_mapper<_NumTy>::num_t, mgpp::err>
     err = strnum_env->do_write_begin(strnum_txn, strnum_dbi,
         [&](::MDB_env* _env, ::MDB_txn* _txn, ::MDB_dbi _dbi) -> mgpp::err 
         {
+            // Look the string up first: a repeat registration has to hand back
+            // the num that is already stored instead of burning a new one.
+            strnum_key = ::MDB_val{ size_t(_str_id.size()), (void*)_str_id.data() };
+            ::MDB_val old_val = { 0, nullptr };
+            ec = ::mdb_get(_txn, _dbi, &strnum_key, &old_val);
+            if (ec == 0) {
+                existing_num = __decode_num(old_val.mv_data, old_val.mv_size);
+                found_existing = true;
+                return mgpp::err::make_ok();
+            }
+            if (MEGO_SYMBOL__UNLIKELY(ec != MDB_NOTFOUND)) {
+                return mgpp::err{ MGEC__ERR, 
+                    "failed to get lmdb value for lmdb_based_id_mapper" };
+            }
+
             ::MDB_stat stat;
             ec = ::mdb_stat(_txn, _dbi, &stat);
             if (MEGO_SYMBOL__UNLIKELY(ec != 0)) {
@@ -387,7 +459,7 @@ inline std::tuple<typename lmdb_based_id_mapper<_NumTy>::num_t, mgpp::err>
             for (size_t i = 0; i < sizeof(num_id); ++i)
                 strnum_buf[i] = (num_id >> (i * 8)) & 0xff;
 
-            strnum_key = ::MDB_val{ size_t(_str_id.size()), (void*)_str_id.data() };
+            // strnum_key was built at the top of this lambda for the lookup.
             strnum_val = ::MDB_val{ sizeof(num_id), strnum_buf };
 
             ec = ::mdb_put(_txn, _dbi, &strnum_key, &strnum_val, 0);
@@ -411,6 +483,16 @@ inline std::tuple<typename lmdb_based_id_mapper<_NumTy>::num_t, mgpp::err>
         return std::make_tuple(num_t(-1), err);
     }
 
+    if (found_existing) {
+        // Nothing was written, so drop the open transaction instead of
+        // committing an empty one, and hand back the num that is already stored.
+        ::mdb_txn_abort(strnum_txn);
+        strnum_txn = nullptr;
+        strnum_txn_cleanup.cancel();
+        strnum_dbi_cleanup.early_exec();
+        return std::make_tuple(existing_num, mgpp::err::make_ok());
+    }
+
     ::MDB_val numstr_key = { sizeof(num_id), strnum_buf };
     ::MDB_val numstr_val = { size_t(_str_id.size()), (void*)_str_id.data()};
 
@@ -419,7 +501,22 @@ inline std::tuple<typename lmdb_based_id_mapper<_NumTy>::num_t, mgpp::err>
     err = numstr_env->do_write_begin(numstr_txn, numstr_dbi,
         [this, &numstr_key, &numstr_val](::MDB_env* _env, ::MDB_txn* _txn, ::MDB_dbi _dbi) -> mgpp::err 
         {
-            int ec = ::mdb_put(_txn, _dbi, &numstr_key, &numstr_val, 0);
+            // A num that already belongs to another string must not be taken
+            // over: the strnum record of that string would point at this num.
+            ::MDB_val old_val = { 0, nullptr };
+            int ec = ::mdb_get(_txn, _dbi, &numstr_key, &old_val);
+            if (ec == 0
+                && (old_val.mv_size != numstr_val.mv_size
+                    || ::memcmp(old_val.mv_data, numstr_val.mv_data, numstr_val.mv_size) != 0)) {
+                return mgpp::err{ MGEC__EXIST, 
+                    "lmdb_based_id_mapper num already mapped to another string" };
+            }
+            if (MEGO_SYMBOL__UNLIKELY(ec != 0 && ec != MDB_NOTFOUND)) {
+                return mgpp::err{ MGEC__ERR, 
+                    "failed to get lmdb value for lmdb_based_id_mapper" };
+            }
+
+            ec = ::mdb_put(_txn, _dbi, &numstr_key, &numstr_val, 0);
             if (MEGO_SYMBOL__UNLIKELY(ec != 0)) {
                 return mgpp::err{ MGEC__ERR, 
                     "failed to put lmdb value for lmdb_based_id_mapper" };

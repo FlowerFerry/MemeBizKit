@@ -534,6 +534,325 @@ TEST_CASE("lmdb_based_id_mapper - multiple inserts", "[lmdb_based_id_mapper]")
 
 }
 
+// --- R08: insert must be a lookup-or-create, not an unconditional allocate ---
+
+static memepp::buffer_view id_bv(const char* s)
+{
+    return memepp::buffer_view{ memepp::string_view{ s,
+        static_cast<memepp::string_view::size_type>(std::strlen(s)) } };
+}
+
+// Counts the keys stored in one of the two tables. Only valid once the mapper
+// is gone: LMDB must not have the same environment open twice in one process.
+static long count_table_entries(const fs::path& dir, const char* table)
+{
+    const std::string env_path =
+        (dir / "id_mapp" / (std::string(table) + ".db")).string();
+
+    long count = -1;
+    MDB_env* env = nullptr;
+    if (mdb_env_create(&env) != 0)
+        return -1;
+    mdb_env_set_mapsize(env, 10485760);
+    if (mdb_env_open(env, env_path.c_str(), MDB_RDONLY, 0664) == 0) {
+        MDB_txn* txn = nullptr;
+        if (mdb_txn_begin(env, nullptr, MDB_RDONLY, &txn) == 0) {
+            MDB_dbi dbi = 0;
+            if (mdb_dbi_open(txn, nullptr, 0, &dbi) == 0) {
+                MDB_stat st;
+                std::memset(&st, 0, sizeof(st));
+                if (mdb_stat(txn, dbi, &st) == 0)
+                    count = static_cast<long>(st.ms_entries);
+                mdb_dbi_close(env, dbi);
+            }
+            mdb_txn_abort(txn);
+        }
+    }
+    mdb_env_close(env);
+    return count;
+}
+
+TEST_CASE("lmdb_based_id_mapper - duplicate insert returns the stored num", "[lmdb_based_id_mapper]")
+{
+    auto dir = make_temp_dir("dup_str");
+    temp_dir_guard dir_guard{ dir };
+
+    uint32_t first_num = 0;
+    uint32_t second_num = 0;
+    {
+        mmbkpp::app::lmdb_based_id_mapper<uint32_t> mapper;
+        mapper.set_dir_path(memepp::string_view{ dir.string().c_str(), static_cast<memepp::string_view::size_type>(dir.string().size()) });
+
+        auto [n1, e1] = mapper.insert_id(id_bv("dev-A"));
+        REQUIRE(e1.ok());
+        auto [n2, e2] = mapper.insert_id(id_bv("dev-A"));
+        REQUIRE(e2.ok());
+        first_num = n1;
+        second_num = n2;
+
+        // both directions still agree
+        auto [by_num, e3] = mapper.get_id(n1);
+        REQUIRE(e3.ok());
+        REQUIRE(by_num == "dev-A");
+
+        auto [by_str, e4] = mapper.get_id(id_bv("dev-A"));
+        REQUIRE(e4.ok());
+        REQUIRE(by_str == n1);
+    }
+
+    REQUIRE(second_num == first_num);
+
+    // one string -> one key per table; strnum also holds the counter key
+    REQUIRE(count_table_entries(dir, "strnum") == 2);
+    REQUIRE(count_table_entries(dir, "numstr") == 1);
+}
+
+TEST_CASE("lmdb_based_id_mapper - duplicate insert leaves no ghost after remove", "[lmdb_based_id_mapper]")
+{
+    auto dir = make_temp_dir("dup_ghost");
+    temp_dir_guard dir_guard{ dir };
+
+    {
+        mmbkpp::app::lmdb_based_id_mapper<uint32_t> mapper;
+        mapper.set_dir_path(memepp::string_view{ dir.string().c_str(), static_cast<memepp::string_view::size_type>(dir.string().size()) });
+
+        auto [num, err] = mapper.insert_id(id_bv("dev-A"));
+        REQUIRE(err.ok());
+
+        auto [num2, err2] = mapper.insert_id(id_bv("dev-A"));
+        REQUIRE(err2.ok());
+        REQUIRE(num2 == num);
+
+        REQUIRE(mapper.remove_id(id_bv("dev-A")).ok());
+
+        // a leftover numstr entry would still answer here
+        auto [by_num, e2] = mapper.get_id(num);
+        REQUIRE(!e2.ok());
+
+        auto [by_str, e3] = mapper.get_id(id_bv("dev-A"));
+        REQUIRE(!e3.ok());
+    }
+
+    REQUIRE(count_table_entries(dir, "numstr") == 0);
+}
+
+TEST_CASE("lmdb_based_id_mapper - explicit num already taken is refused", "[lmdb_based_id_mapper]")
+{
+    auto dir = make_temp_dir("dup_num");
+    temp_dir_guard dir_guard{ dir };
+
+    mmbkpp::app::lmdb_based_id_mapper<uint32_t> mapper;
+    mapper.set_dir_path(memepp::string_view{ dir.string().c_str(), static_cast<memepp::string_view::size_type>(dir.string().size()) });
+
+    REQUIRE(mapper.insert_id(id_bv("dev-B"), 7).ok());
+
+    // num 7 belongs to dev-B: dev-C must not take it over
+    auto err = mapper.insert_id(id_bv("dev-C"), 7);
+    REQUIRE(!err.ok());
+    REQUIRE(err.code() == MGEC__EXIST);
+
+    auto [num, e1] = mapper.get_id(id_bv("dev-B"));
+    REQUIRE(e1.ok());
+    REQUIRE(num == 7);
+
+    auto [str, e2] = mapper.get_id(static_cast<uint32_t>(7));
+    REQUIRE(e2.ok());
+    REQUIRE(str == "dev-B");
+
+    // dev-C was not registered at all
+    auto [num_c, e3] = mapper.get_id(id_bv("dev-C"));
+    REQUIRE(!e3.ok());
+}
+
+TEST_CASE("lmdb_based_id_mapper - explicit insert keeps the mapping stable", "[lmdb_based_id_mapper]")
+{
+    auto dir = make_temp_dir("dup_same");
+    temp_dir_guard dir_guard{ dir };
+
+    {
+        mmbkpp::app::lmdb_based_id_mapper<uint32_t> mapper;
+        mapper.set_dir_path(memepp::string_view{ dir.string().c_str(), static_cast<memepp::string_view::size_type>(dir.string().size()) });
+
+        // the same pair twice is a no-op
+        REQUIRE(mapper.insert_id(id_bv("dev-B"), 7).ok());
+        REQUIRE(mapper.insert_id(id_bv("dev-B"), 7).ok());
+
+        // an automatic insert must find the existing mapping, not allocate
+        auto [auto_num, e1] = mapper.insert_id(id_bv("dev-B"));
+        REQUIRE(e1.ok());
+        REQUIRE(auto_num == 7);
+
+        // rebinding the string to another num is refused
+        auto err = mapper.insert_id(id_bv("dev-B"), 8);
+        REQUIRE(!err.ok());
+        REQUIRE(err.code() == MGEC__EXIST);
+
+        auto [str, e2] = mapper.get_id(static_cast<uint32_t>(7));
+        REQUIRE(e2.ok());
+        REQUIRE(str == "dev-B");
+
+        auto [num_8, e3] = mapper.get_id(static_cast<uint32_t>(8));
+        REQUIRE(!e3.ok());
+    }
+
+    REQUIRE(count_table_entries(dir, "numstr") == 1);
+}
+
+TEST_CASE("lmdb_based_id_mapper - repeat insert does not consume nums", "[lmdb_based_id_mapper]")
+{
+    auto dir = make_temp_dir("dup_budget");
+    temp_dir_guard dir_guard{ dir };
+
+    {
+        mmbkpp::app::lmdb_based_id_mapper<uint32_t> mapper;
+        mapper.set_dir_path(memepp::string_view{ dir.string().c_str(), static_cast<memepp::string_view::size_type>(dir.string().size()) });
+
+        auto [first, e1] = mapper.insert_id(id_bv("dev-A"));
+        REQUIRE(e1.ok());
+
+        for (int i = 0; i < 3; ++i) {
+            auto [again, e] = mapper.insert_id(id_bv("dev-A"));
+            REQUIRE(e.ok());
+            REQUIRE(again == first);
+        }
+
+        // the counter must not have been touched by those three repeats
+        auto [next_num, e2] = mapper.insert_id(id_bv("dev-B"));
+        REQUIRE(e2.ok());
+        REQUIRE(next_num == first + 1);
+    }
+
+    REQUIRE(count_table_entries(dir, "strnum") == 3);   // dev-A, dev-B, counter
+    REQUIRE(count_table_entries(dir, "numstr") == 2);
+}
+
+TEST_CASE("lmdb_based_id_mapper - custom generator runs once per string", "[lmdb_based_id_mapper]")
+{
+    auto dir = make_temp_dir("dup_generator");
+    temp_dir_guard dir_guard{ dir };
+
+    int calls = 0;
+    uint32_t next_id = 100;
+    {
+        mmbkpp::app::lmdb_based_id_mapper<uint32_t> mapper;
+        mapper.set_dir_path(memepp::string_view{ dir.string().c_str(), static_cast<memepp::string_view::size_type>(dir.string().size()) });
+        mapper.set_num_generator([&calls, &next_id](const memepp::buffer_view&, size_t) -> uint32_t {
+            ++calls;
+            return next_id++;
+        });
+
+        auto [n1, e1] = mapper.insert_id(id_bv("dev-A"));
+        REQUIRE(e1.ok());
+        REQUIRE(n1 == 100);
+
+        auto [n1_again, e2] = mapper.insert_id(id_bv("dev-A"));
+        REQUIRE(e2.ok());
+        REQUIRE(n1_again == n1);
+
+        auto [n2, e3] = mapper.insert_id(id_bv("dev-B"));
+        REQUIRE(e3.ok());
+        REQUIRE(n2 == 101);
+    }
+
+    REQUIRE(calls == 2);   // the repeat never reached the generator
+}
+
+TEST_CASE("lmdb_based_id_mapper - the mapping survives reopening", "[lmdb_based_id_mapper]")
+{
+    auto dir = make_temp_dir("dup_reopen");
+    temp_dir_guard dir_guard{ dir };
+
+    uint32_t first = 0;
+    {
+        mmbkpp::app::lmdb_based_id_mapper<uint32_t> mapper;
+        mapper.set_dir_path(memepp::string_view{ dir.string().c_str(), static_cast<memepp::string_view::size_type>(dir.string().size()) });
+        auto [n, e] = mapper.insert_id(id_bv("dev-A"));
+        REQUIRE(e.ok());
+        first = n;
+    }
+
+    {
+        // fresh instance: the counter is reloaded from the database
+        mmbkpp::app::lmdb_based_id_mapper<uint32_t> mapper;
+        mapper.set_dir_path(memepp::string_view{ dir.string().c_str(), static_cast<memepp::string_view::size_type>(dir.string().size()) });
+
+        auto [same, e1] = mapper.insert_id(id_bv("dev-A"));
+        REQUIRE(e1.ok());
+        REQUIRE(same == first);
+
+        auto [next_num, e2] = mapper.insert_id(id_bv("dev-B"));
+        REQUIRE(e2.ok());
+        REQUIRE(next_num == first + 1);
+
+        auto [by_num, e3] = mapper.get_id(first);
+        REQUIRE(e3.ok());
+        REQUIRE(by_num == "dev-A");
+    }
+
+    REQUIRE(count_table_entries(dir, "numstr") == 2);
+}
+
+TEST_CASE("lmdb_based_id_mapper - reinsert after remove allocates a new num", "[lmdb_based_id_mapper]")
+{
+    auto dir = make_temp_dir("dup_reinsert");
+    temp_dir_guard dir_guard{ dir };
+
+    {
+        mmbkpp::app::lmdb_based_id_mapper<uint32_t> mapper;
+        mapper.set_dir_path(memepp::string_view{ dir.string().c_str(), static_cast<memepp::string_view::size_type>(dir.string().size()) });
+
+        auto [n1, e1] = mapper.insert_id(id_bv("dev-A"));
+        REQUIRE(e1.ok());
+
+        REQUIRE(mapper.remove_id(id_bv("dev-A")).ok());
+
+        auto [n2, e2] = mapper.insert_id(id_bv("dev-A"));
+        REQUIRE(e2.ok());
+        REQUIRE(n2 != n1);
+        REQUIRE(n2 == n1 + 1);          // removed nums are not handed out again
+
+        auto [old_str, e3] = mapper.get_id(n1);
+        REQUIRE(!e3.ok());
+
+        auto [by_str, e4] = mapper.get_id(id_bv("dev-A"));
+        REQUIRE(e4.ok());
+        REQUIRE(by_str == n2);
+    }
+
+    REQUIRE(count_table_entries(dir, "strnum") == 2);   // dev-A, counter
+    REQUIRE(count_table_entries(dir, "numstr") == 1);
+}
+
+TEST_CASE("lmdb_based_id_mapper - a refused num becomes usable once freed", "[lmdb_based_id_mapper]")
+{
+    auto dir = make_temp_dir("dup_reuse");
+    temp_dir_guard dir_guard{ dir };
+
+    {
+        mmbkpp::app::lmdb_based_id_mapper<uint32_t> mapper;
+        mapper.set_dir_path(memepp::string_view{ dir.string().c_str(), static_cast<memepp::string_view::size_type>(dir.string().size()) });
+
+        REQUIRE(mapper.insert_id(id_bv("dev-B"), 7).ok());
+
+        auto err = mapper.insert_id(id_bv("dev-C"), 7);
+        REQUIRE(!err.ok());
+        REQUIRE(err.code() == MGEC__EXIST);
+
+        // freeing the owner releases the num for somebody else
+        REQUIRE(mapper.remove_id(id_bv("dev-B")).ok());
+        REQUIRE(mapper.insert_id(id_bv("dev-C"), 7).ok());
+
+        auto [str, e1] = mapper.get_id(static_cast<uint32_t>(7));
+        REQUIRE(e1.ok());
+        REQUIRE(str == "dev-C");
+
+        auto [num_b, e2] = mapper.get_id(id_bv("dev-B"));
+        REQUIRE(!e2.ok());
+    }
+
+    REQUIRE(count_table_entries(dir, "numstr") == 1);
+}
+
 TEST_CASE("lmdb_based_id_mapper - setters and getters", "[lmdb_based_id_mapper]")
 {
     auto dir = make_temp_dir("setters");
