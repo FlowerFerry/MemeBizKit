@@ -2,6 +2,8 @@
 #ifndef MMUPP_STREAM_PACKAGE_HPP_INCLUDED
 #define MMUPP_STREAM_PACKAGE_HPP_INCLUDED
 
+#include <cstdint>
+
 #include <megopp/err/err.h>
 #include <memepp/buffer.hpp>
 #include <memepp/buffer_view.hpp>
@@ -27,7 +29,8 @@ namespace stream {
             chksum_succ_cb_(nullptr),
             min_limit_package_size_(0),
             max_limit_package_size_(SIZE_MAX),
-            head_matched_(false)
+            head_matched_(false),
+            dropped_bytes_(0)
         {
             recv_wait_timer_.set_interval(3000);
             recv_wait_timer_.on([](chrono::passive_timer* _timer, void* _userdata) 
@@ -90,6 +93,14 @@ namespace stream {
             return max_limit_package_size_;
         }
         
+        //! Bytes discarded because they could never start a frame: junk in
+        //! front of a head, or a head that never matched. Cumulative over the
+        //! lifetime; clear_recv_cache() does not reset it.
+        inline uint64_t dropped_bytes() const noexcept
+        {
+            return dropped_bytes_;
+        }
+
         inline void clear_recv_cache() noexcept
         {
             recv_wait_cache_.clear();
@@ -101,6 +112,12 @@ namespace stream {
 
     private:
 
+        //! Parses one frame out of `_buf`.
+        //! `*_offset` on return:
+        //!   ok    - how many leading bytes of `_buf` were consumed;
+        //!   AGAIN - how many leading bytes of `_buf` can never start a frame
+        //!           (already counted in dropped_bytes_); 0 means `_buf` ends
+        //!           in a truncated head and the caller has to wait for more.
         inline mgpp::err raw_input_part(
             const memepp::buffer_view& _buf, mgu_timestamp_t _now, mmint_t* _offset);
 
@@ -115,6 +132,7 @@ namespace stream {
         memepp::variable_buffer recv_wait_cache_;
         memepp::variable_buffer recv_curr_cache_;
         bool head_matched_;
+        uint64_t dropped_bytes_;
     };
 
     inline mgpp::err package_preproc::raw_input(const memepp::buffer_view& _buf, mgu_timestamp_t _now)
@@ -129,41 +147,86 @@ namespace stream {
         if (min_limit_package_size_ > max_limit_package_size_)
             return mgpp::err{ MGEC__INVAL, "package_preproc min_limit exceeds max_limit" };
 
-        if (!recv_wait_cache_.empty()) {
-            mmint_t offset = 0;
-            auto err = raw_input_part(recv_wait_cache_, _now, &offset);
-            if (err && err != mgpp::make_err_cond(MGEC__AGAIN, mgpp::get_genrc_err_cat()))
-            {
-                return err;
-            }
+        memepp::buffer_view pending = _buf;   // a view copy, not a data copy
 
-            if (err.ok() && offset > 0)
+        // 1) Continue with the bytes that are still pending. The new bytes are
+        //    joined to them only when the pending data ends in a truncated head;
+        //    that is the single copy here, and only when a frame really does
+        //    straddle two calls.
+        if (!recv_wait_cache_.empty())
+        {
+            for (;;)
             {
-                recv_wait_cache_.remove(0, offset);
-                // The new input follows the bytes still queued in
-                // recv_wait_cache_, so append it there instead of dropping it.
-                // The next call or poll() continues in stream order.
-                if (!_buf.empty())
-                    recv_wait_cache_.append(_buf.data(), _buf.size());
-                return 0;
+                mmint_t offset = 0;
+                auto err = raw_input_part(recv_wait_cache_, _now, &offset);
+
+                if (err && err != mgpp::make_err_cond(MGEC__AGAIN, mgpp::get_genrc_err_cat()))
+                    return err;
+
+                if (err.ok())
+                {
+                    if (offset > 0)
+                        recv_wait_cache_.remove(0, offset);
+                    if (!pending.empty())
+                        recv_wait_cache_.append(pending.data(), pending.size());
+                    return 0;
+                }
+
+                // AGAIN: the leading `offset` bytes can never start a frame and
+                // were counted by raw_input_part; drop them and look again.
+                if (offset > 0)
+                {
+                    const mmint_t drop = (offset < recv_wait_cache_.size())
+                                       ? offset
+                                       : recv_wait_cache_.size();
+                    recv_wait_cache_.remove(0, drop);
+                    if (recv_wait_cache_.empty())
+                        break;               // parse the new bytes in place below
+                    continue;
+                }
+
+                // Truncated head at the end of the pending data: the rest of the
+                // frame is in the new bytes, so join them once and retry.
+                if (pending.empty())
+                    return 0;
+
+                recv_wait_cache_.append(pending.data(), pending.size());
+                pending = memepp::buffer_view{};
             }
         }
 
-        if (!_buf.empty()) {
-            mmint_t offset = 0;
-            auto err = raw_input_part(_buf, _now, &offset);
-            if (err && err != mgpp::make_err_cond(MGEC__AGAIN, mgpp::get_genrc_err_cat()))
-            {
-                return err;
-            }
+        // 2) Nothing pending: parse the caller's buffer in place. Junk between
+        //    frames is skipped by moving the view, so nothing is copied here.
+        const mmint_t total = mmint_t(pending.size());
+        for (mmint_t pos = 0; pos < total; )
+        {
+            const memepp::buffer_view rest{ pending.data() + pos, total - pos };
 
-            if (err.ok() && offset > 0)
+            mmint_t offset = 0;
+            auto err = raw_input_part(rest, _now, &offset);
+
+            if (err && err != mgpp::make_err_cond(MGEC__AGAIN, mgpp::get_genrc_err_cat()))
+                return err;
+
+            if (err.ok())
             {
-                recv_wait_cache_.append(_buf.data() + offset, _buf.size() - offset);
+                if (offset > 0 && offset < rest.size())
+                    recv_wait_cache_.append(rest.data() + offset, rest.size() - offset);
                 return 0;
             }
-        }
 
+            // AGAIN: `offset` leading bytes of `rest` are junk (already counted);
+            // skip them and re-parse the tail without copying.
+            if (offset > 0)
+            {
+                pos += offset;
+                continue;
+            }
+
+            // Truncated head at the tail: keep it for the next call.
+            recv_wait_cache_.append(rest.data(), rest.size());
+            return 0;
+        }
         return 0;
     }
 
@@ -191,6 +254,8 @@ namespace stream {
                     {
                         if (index + head_match_.size() > _buf.size())
                         {
+                            // Bytes before the candidate can never start a frame.
+                            dropped_bytes_ += uint64_t(index);
                             *_offset = index;
                             return MGEC__AGAIN;
                         }
@@ -200,6 +265,7 @@ namespace stream {
                                 head_match_.data(), head_match_.size()) == 0)
                             {
                                 if (index > 0) {
+                                    dropped_bytes_ += uint64_t(index);
                                     *_offset = index;
                                     return MGEC__AGAIN;
                                 }
@@ -210,6 +276,7 @@ namespace stream {
                 }
                 if (index == _buf.size()) 
                 {
+                    dropped_bytes_ += uint64_t(index);
                     *_offset = index;
                     return MGEC__AGAIN;
                 }
@@ -256,7 +323,16 @@ namespace stream {
                     {
                         if (index + head_match_.size() > recv_curr_cache_.size())
                         {
-                            *_offset = index;
+                            // The junk in front of the candidate lives inside the
+                            // prefix, so it is dropped here. `index` is an index
+                            // into recv_curr_cache_, not into the caller's buffer,
+                            // so *_offset stays 0: nothing there is junk.
+                            if (index > 0)
+                            {
+                                dropped_bytes_ += uint64_t(index);
+                                recv_curr_cache_.remove(0, index);
+                            }
+                            *_offset = 0;
                             return MGEC__AGAIN;
                         }
                         else
@@ -274,7 +350,9 @@ namespace stream {
                 }
                 if (index == recv_curr_cache_.size())
                 {
+                    dropped_bytes_ += uint64_t(recv_curr_cache_.size());
                     recv_curr_cache_.clear();
+                    *_offset = 0;
                     return MGEC__AGAIN;
                 }
 

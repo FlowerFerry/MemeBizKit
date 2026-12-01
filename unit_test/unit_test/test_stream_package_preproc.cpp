@@ -219,7 +219,7 @@ TEST_CASE("package_preproc - head_match: packet with matching head fires recv_cb
 // TC#9 – head_match set, junk bytes before head: first call returns without firing
 //         recv_cb; aligned second call fires recv_cb
 // ---------------------------------------------------------------------------
-TEST_CASE("package_preproc - head_match: junk before head skipped, second call succeeds", "[package_preproc]")
+TEST_CASE("package_preproc - head_match: junk before head skipped in the same call", "[package_preproc]")
 {
     TestCtx ctx;
     ctx.forced_len = 3;
@@ -228,19 +228,19 @@ TEST_CASE("package_preproc - head_match: junk before head skipped, second call s
     const char head[] = {'\xAB'};
     pp.set_head_match(bv(head, 1));
 
-    // two junk bytes + one-byte head → raw_input_part returns EAGAIN at offset 2
-    // raw_input swallows EAGAIN and returns 0; recv_cb not fired
+    // The two junk bytes are skipped in place, so the frame behind them is
+    // delivered by this same call.
     const char buf_junk[] = {'\x00', '\x00', '\xAB', 'P', 'Q'};
     auto err = pp.raw_input(bv(buf_junk, mmint_t(sizeof(buf_junk))), k_now);
     REQUIRE(err.ok());
-    REQUIRE(ctx.received.empty());
+    REQUIRE(ctx.received.size() == 1);
+    REQUIRE(ctx.received[0][1] == 'P');
 
-    // aligned buffer starting with the head byte
+    // The same frame arrives again: nothing is deduplicated.
     const char buf_aligned[] = {'\xAB', 'P', 'Q'};
     err = pp.raw_input(bv(buf_aligned, mmint_t(sizeof(buf_aligned))), k_now);
     REQUIRE(err.ok());
-    REQUIRE(ctx.received.size() == 1);
-    REQUIRE(ctx.received[0][1] == 'P');
+    REQUIRE(ctx.received.size() == 2);
 }
 
 // ---------------------------------------------------------------------------
@@ -411,4 +411,604 @@ TEST_CASE("package_preproc - min_limit above max_limit returns INVAL", "[package
     REQUIRE(!err.ok());
     REQUIRE(err == mgpp::make_err_cond(MGEC__INVAL, mgpp::get_genrc_err_cat()));
     REQUIRE(ctx.received.empty());
+}
+
+// ---------------------------------------------------------------------------
+// R07: losing sync must not swallow the frames that follow the junk.
+// head = {0xAA, 0x55}, frame length forced to 6 bytes.
+// ---------------------------------------------------------------------------
+static void set_head_aa55(mmbkpp::stream::package_preproc& pp)
+{
+    const char head[] = {'\xAA', '\x55'};
+    pp.set_head_match(bv(head, 2));
+}
+
+TEST_CASE("package_preproc - junk between two frames in one buffer", "[package_preproc]")
+{
+    TestCtx ctx;
+    ctx.forced_len = 6;
+    auto pp = make_pp(ctx);
+    set_head_aa55(pp);
+
+    // frame 1, two junk bytes, frame 2 - all in one call
+    const char buf[] = {'\xAA', '\x55', 'A', 'B', 'C', 'D',
+                        '\x00', '\x00',
+                        '\xAA', '\x55', 'E', 'F', 'G', 'H'};
+
+    auto err = pp.raw_input(bv(buf, mmint_t(sizeof(buf))), k_now);
+    REQUIRE(err.ok());
+    REQUIRE(ctx.received.size() == 1);   // frame 1, the junk goes to the cache
+
+    // let the parser continue on the cached bytes
+    err = pp.poll(k_now);
+    REQUIRE(err.ok());
+
+    REQUIRE(ctx.received.size() == 2);   // frame 2 must survive
+    REQUIRE(ctx.received[0][2] == 'A');
+    REQUIRE(ctx.received[1][2] == 'E');
+}
+
+TEST_CASE("package_preproc - junk before the head in one buffer", "[package_preproc]")
+{
+    TestCtx ctx;
+    ctx.forced_len = 6;
+    auto pp = make_pp(ctx);
+    set_head_aa55(pp);
+
+    const char buf[] = {'\x00', '\x00',
+                        '\xAA', '\x55', 'A', 'B', 'C', 'D'};
+
+    auto err = pp.raw_input(bv(buf, mmint_t(sizeof(buf))), k_now);
+    REQUIRE(err.ok());
+
+    // the junk is skipped, the frame that follows it is delivered
+    REQUIRE(ctx.received.size() == 1);
+    REQUIRE(ctx.received[0][2] == 'A');
+    REQUIRE(pp.dropped_bytes() == 2);
+}
+
+TEST_CASE("package_preproc - frame split at the pending bytes boundary", "[package_preproc]")
+{
+    TestCtx ctx;
+    ctx.forced_len = 6;
+    auto pp = make_pp(ctx);
+    set_head_aa55(pp);
+
+    // frame 1 delivered, the trailing 0xAA stays pending
+    const char first[] = {'\xAA', '\x55', 'A', 'B', 'C', 'D', '\xAA'};
+    auto err = pp.raw_input(bv(first, mmint_t(sizeof(first))), k_now);
+    REQUIRE(err.ok());
+    REQUIRE(ctx.received.size() == 1);
+
+    // together with the pending 0xAA this is frame 2: AA 55 45 46 47 48
+    const char second[] = {'\x55', 'E', 'F', 'G', 'H'};
+    err = pp.raw_input(bv(second, mmint_t(sizeof(second))), k_now);
+    REQUIRE(err.ok());
+
+    REQUIRE(ctx.received.size() == 2);
+    REQUIRE(ctx.received[1][2] == 'E');
+}
+
+TEST_CASE("package_preproc - pure noise is dropped without an error", "[package_preproc]")
+{
+    TestCtx ctx;
+    ctx.forced_len = 6;
+    auto pp = make_pp(ctx);
+    set_head_aa55(pp);
+
+    const char noise[] = {'\x01', '\x02', '\x03'};
+    auto err = pp.raw_input(bv(noise, mmint_t(sizeof(noise))), k_now);
+    REQUIRE(err.ok());
+    REQUIRE(ctx.received.empty());
+
+    const char frame[] = {'\xAA', '\x55', 'A', 'B', 'C', 'D'};
+    err = pp.raw_input(bv(frame, mmint_t(sizeof(frame))), k_now);
+    REQUIRE(err.ok());
+    REQUIRE(ctx.received.size() == 1);
+    REQUIRE(ctx.received[0][2] == 'A');
+}
+
+TEST_CASE("package_preproc - trailing junk after a frame fires nothing extra", "[package_preproc]")
+{
+    TestCtx ctx;
+    ctx.forced_len = 6;
+    auto pp = make_pp(ctx);
+    set_head_aa55(pp);
+
+    const char buf[] = {'\xAA', '\x55', 'A', 'B', 'C', 'D', '\x13', '\x37'};
+    auto err = pp.raw_input(bv(buf, mmint_t(sizeof(buf))), k_now);
+    REQUIRE(err.ok());
+    REQUIRE(ctx.received.size() == 1);
+
+    // the junk must not be turned into a phantom frame
+    err = pp.poll(k_now);
+    REQUIRE(err.ok());
+    REQUIRE(ctx.received.size() == 1);
+}
+
+TEST_CASE("package_preproc - junk pending, then a complete frame in a later call", "[package_preproc]")
+{
+    TestCtx ctx;
+    ctx.forced_len = 6;
+    auto pp = make_pp(ctx);
+    set_head_aa55(pp);
+
+    const char first[] = {'\xAA', '\x55', 'A', 'B', 'C', 'D', '\x13', '\x37'};
+    auto err = pp.raw_input(bv(first, mmint_t(sizeof(first))), k_now);
+    REQUIRE(err.ok());
+    REQUIRE(ctx.received.size() == 1);
+
+    const char second[] = {'\xAA', '\x55', 'E', 'F', 'G', 'H'};
+    err = pp.raw_input(bv(second, mmint_t(sizeof(second))), k_now);
+    REQUIRE(err.ok());
+    REQUIRE(ctx.received.size() == 2);
+    REQUIRE(ctx.received[1][2] == 'E');
+}
+
+TEST_CASE("package_preproc - payload may contain the head bytes", "[package_preproc]")
+{
+    TestCtx ctx;
+    ctx.forced_len = 6;
+    auto pp = make_pp(ctx);
+    set_head_aa55(pp);
+
+    const char buf[] = {'\xAA', '\x55', '\xAA', '\x55', 'A', 'B'};
+    auto err = pp.raw_input(bv(buf, mmint_t(sizeof(buf))), k_now);
+    REQUIRE(err.ok());
+    REQUIRE(ctx.received.size() == 1);
+    // the whole frame is handed over, including the head bytes inside it
+    REQUIRE(ctx.received[0].size() == 6);
+    REQUIRE(ctx.received[0][2] == '\xAA');
+    REQUIRE(ctx.received[0][3] == '\x55');
+}
+
+TEST_CASE("package_preproc - two complete frames in one buffer, second via poll", "[package_preproc]")
+{
+    TestCtx ctx;
+    ctx.forced_len = 6;
+    auto pp = make_pp(ctx);
+    set_head_aa55(pp);
+
+    const char buf[] = {'\xAA', '\x55', 'A', 'B', 'C', 'D',
+                        '\xAA', '\x55', 'E', 'F', 'G', 'H'};
+    auto err = pp.raw_input(bv(buf, mmint_t(sizeof(buf))), k_now);
+    REQUIRE(err.ok());
+    REQUIRE(ctx.received.size() == 1);
+
+    err = pp.poll(k_now);
+    REQUIRE(err.ok());
+    REQUIRE(ctx.received.size() == 2);
+    REQUIRE(ctx.received[1][2] == 'E');
+}
+
+TEST_CASE("package_preproc - half a head at the end of a call", "[package_preproc]")
+{
+    TestCtx ctx;
+    ctx.forced_len = 6;
+    auto pp = make_pp(ctx);
+    set_head_aa55(pp);
+
+    const char first[] = {'\xAA'};
+    auto err = pp.raw_input(bv(first, mmint_t(sizeof(first))), k_now);
+    REQUIRE(err.ok());
+    REQUIRE(ctx.received.empty());
+
+    // together with the pending 0xAA this is AA 55 41 42 43 44
+    const char second[] = {'\x55', 'A', 'B', 'C', 'D'};
+    err = pp.raw_input(bv(second, mmint_t(sizeof(second))), k_now);
+    REQUIRE(err.ok());
+    REQUIRE(ctx.received.size() == 1);
+    REQUIRE(ctx.received[0][2] == 'A');
+}
+
+TEST_CASE("package_preproc - junk plus half a head, completed later", "[package_preproc]")
+{
+    TestCtx ctx;
+    ctx.forced_len = 6;
+    auto pp = make_pp(ctx);
+    set_head_aa55(pp);
+
+    const char first[] = {'\x00', '\xAA'};
+    auto err = pp.raw_input(bv(first, mmint_t(sizeof(first))), k_now);
+    REQUIRE(err.ok());
+    REQUIRE(ctx.received.empty());
+
+    const char second[] = {'\x55', 'A', 'B', 'C', 'D'};
+    err = pp.raw_input(bv(second, mmint_t(sizeof(second))), k_now);
+    REQUIRE(err.ok());
+    REQUIRE(ctx.received.size() == 1);
+    REQUIRE(ctx.received[0][2] == 'A');
+}
+
+TEST_CASE("package_preproc - repeated head byte before the real frame", "[package_preproc]")
+{
+    TestCtx ctx;
+    ctx.forced_len = 6;
+    auto pp = make_pp(ctx);
+    set_head_aa55(pp);
+
+    // 0xAA at the end is a candidate whose second byte never arrives
+    const char first[] = {'\xAA', '\xAA', '\xAA'};
+    auto err = pp.raw_input(bv(first, mmint_t(sizeof(first))), k_now);
+    REQUIRE(err.ok());
+    REQUIRE(ctx.received.empty());
+
+    const char second[] = {'\x55', 'A', 'B', 'C', 'D'};
+    err = pp.raw_input(bv(second, mmint_t(sizeof(second))), k_now);
+    REQUIRE(err.ok());
+    REQUIRE(ctx.received.size() == 1);
+    REQUIRE(ctx.received[0][2] == 'A');
+}
+
+// ---------------------------------------------------------------------------
+// R07: the same losses with a real frame format - Modbus RTU responses.
+// The slave address is the sync byte, the checksum callback verifies a real
+// CRC-16/MODBUS, and every delivered frame is compared byte for byte.
+// ---------------------------------------------------------------------------
+namespace {
+
+static uint16_t mb_crc16(const uint8_t* data, size_t len)
+{
+    uint16_t crc = 0xFFFF;
+    for (size_t i = 0; i < len; ++i)
+    {
+        crc ^= uint16_t(data[i]);
+        for (int bit = 0; bit < 8; ++bit)
+            crc = (crc & 1u) ? uint16_t((crc >> 1) ^ 0xA001u) : uint16_t(crc >> 1);
+    }
+    return crc;
+}
+
+// addr, func, middle bytes..., crc_lo, crc_hi
+static std::vector<uint8_t> mb_frame(uint8_t addr, uint8_t func, const std::vector<uint8_t>& body)
+{
+    std::vector<uint8_t> f;
+    f.push_back(addr);
+    f.push_back(func);
+    f.insert(f.end(), body.begin(), body.end());
+
+    const uint16_t crc = mb_crc16(f.data(), f.size());
+    f.push_back(uint8_t(crc & 0xFFu));
+    f.push_back(uint8_t((crc >> 8) & 0xFFu));
+    return f;
+}
+
+// addr, func, byte_count, data..., crc_lo, crc_hi
+static std::vector<uint8_t> mb_response(uint8_t addr, uint8_t func, const std::vector<uint8_t>& data)
+{
+    std::vector<uint8_t> body;
+    body.push_back(uint8_t(data.size()));
+    body.insert(body.end(), data.begin(), data.end());
+    return mb_frame(addr, func, body);
+}
+
+// addr, func|0x80, exception_code, crc_lo, crc_hi
+static std::vector<uint8_t> mb_exception(uint8_t addr, uint8_t func, uint8_t code)
+{
+    return mb_frame(addr, uint8_t(func | 0x80u), { code });
+}
+
+struct MbCtx
+{
+    std::vector<std::string> frames;
+};
+
+static mgpp::err mb_recv(const memepp::buffer_view& buf, mmbkpp::stream::package_preproc*, void* ud)
+{
+    auto* ctx = static_cast<MbCtx*>(ud);
+    ctx->frames.emplace_back(reinterpret_cast<const char*>(buf.data()), size_t(buf.size()));
+    return mgpp::err::make_ok();
+}
+
+// Header bytes may span the accumulated prefix and the newly arrived bytes.
+static uint8_t mb_byte_at(const memepp::buffer_view& curr, const memepp::buffer_view& wait, size_t idx)
+{
+    if (idx < size_t(curr.size()))
+        return uint8_t(curr.at(mmint_t(idx)));
+    return uint8_t(wait.at(mmint_t(idx - size_t(curr.size()))));
+}
+
+static mgpp::err mb_calc_len(const memepp::buffer_view& curr, const memepp::buffer_view& wait, size_t* len, void*)
+{
+    const size_t have = size_t(curr.size()) + size_t(wait.size());
+
+    // Not enough to read addr + func + count yet: ask for one more byte.
+    if (have < 3)
+    {
+        *len = have + 1;
+        return mgpp::err::make_ok();
+    }
+
+    const uint8_t func = mb_byte_at(curr, wait, 1);
+
+    if ((func & 0x80u) != 0)                       // exception response
+    {
+        *len = 5;
+        return mgpp::err::make_ok();
+    }
+    if (func == 0x06 || func == 0x10 || func == 0x05 || func == 0x0F)
+    {
+        *len = 8;                                  // fixed-size request/echo
+        return mgpp::err::make_ok();
+    }
+
+    // addr + func + byte_count + data[byte_count] + crc[2]
+    *len = 3 + size_t(mb_byte_at(curr, wait, 2)) + 2;
+    return mgpp::err::make_ok();
+}
+
+static mgpp::err mb_chksum(const memepp::buffer_view& buf, void*)
+{
+    const size_t n = size_t(buf.size());
+    if (n < 4)
+        return mgpp::err{ MGEC__PROTO };
+
+    const auto* p = reinterpret_cast<const uint8_t*>(buf.data());
+    const uint16_t expect = uint16_t(uint16_t(p[n - 2]) | uint16_t(uint16_t(p[n - 1]) << 8));
+    if (mb_crc16(p, n - 2) != expect)
+        return mgpp::err{ MGEC__PROTO };
+    return mgpp::err::make_ok();
+}
+
+static void mb_setup(mmbkpp::stream::package_preproc& pp)
+{
+    pp.set_recv_cb(&mb_recv);
+    pp.set_calc_len_cb(&mb_calc_len);
+    pp.set_checksum_succ_cb(&mb_chksum);
+
+    const char head[] = { 0x01 };        // slave address as the sync byte
+    pp.set_head_match(bv(head, 1));
+    pp.set_min_limit_package_size(3);    // addr + func + byte count
+}
+
+static void mb_feed(mmbkpp::stream::package_preproc& pp, const std::vector<uint8_t>& v)
+{
+    (void)pp.raw_input(bv(reinterpret_cast<const char*>(v.data()), mmint_t(v.size())), k_now);
+}
+
+static bool mb_same(const std::string& s, const std::vector<uint8_t>& v)
+{
+    return s.size() == v.size() && std::memcmp(s.data(), v.data(), v.size()) == 0;
+}
+
+} // namespace
+
+TEST_CASE("package_preproc - modbus: three responses appended in one buffer", "[package_preproc]")
+{
+    MbCtx ctx;
+    mmbkpp::stream::package_preproc pp(&ctx);
+    mb_setup(pp);
+
+    const auto r1 = mb_response(0x01, 0x03, { 0x00, 0x0A, 0x00, 0x0B });
+    const auto r2 = mb_response(0x01, 0x03, { 0x01, 0x02 });
+    const auto r3 = mb_response(0x01, 0x04, { 0x00, 0x64 });
+
+    std::vector<uint8_t> all = r1;
+    all.insert(all.end(), r2.begin(), r2.end());
+    all.insert(all.end(), r3.begin(), r3.end());
+    mb_feed(pp, all);
+
+    (void)pp.poll(k_now);
+    (void)pp.poll(k_now);
+
+    REQUIRE(ctx.frames.size() == 3);
+    REQUIRE(mb_same(ctx.frames[0], r1));
+    REQUIRE(mb_same(ctx.frames[1], r2));
+    REQUIRE(mb_same(ctx.frames[2], r3));
+}
+
+TEST_CASE("package_preproc - modbus: tail of an earlier response before a valid one", "[package_preproc]")
+{
+    MbCtx ctx;
+    mmbkpp::stream::package_preproc pp(&ctx);
+    mb_setup(pp);
+
+    const auto good = mb_response(0x01, 0x03, { 0x00, 0x0A, 0x00, 0x0B });
+
+    // what is left of a previous response: data + CRC, no address in front
+    std::vector<uint8_t> buf = { 0x00, 0x0B, 0x11, 0x22 };
+    buf.insert(buf.end(), good.begin(), good.end());
+
+    mb_feed(pp, buf);
+
+    REQUIRE(ctx.frames.size() == 1);
+    REQUIRE(mb_same(ctx.frames[0], good));
+}
+
+TEST_CASE("package_preproc - modbus: one stray byte between two responses", "[package_preproc]")
+{
+    MbCtx ctx;
+    mmbkpp::stream::package_preproc pp(&ctx);
+    mb_setup(pp);
+
+    const auto r1 = mb_response(0x01, 0x03, { 0x00, 0x0A, 0x00, 0x0B });
+    const auto r2 = mb_response(0x01, 0x03, { 0x00, 0x14, 0x00, 0x15 });
+
+    std::vector<uint8_t> buf = r1;
+    buf.push_back(0xFF);                       // a byte dropped in by line noise
+    buf.insert(buf.end(), r2.begin(), r2.end());
+
+    mb_feed(pp, buf);
+    REQUIRE(ctx.frames.size() == 1);
+
+    (void)pp.poll(k_now);
+
+    REQUIRE(ctx.frames.size() == 2);
+    REQUIRE(mb_same(ctx.frames[0], r1));
+    REQUIRE(mb_same(ctx.frames[1], r2));
+    REQUIRE(pp.dropped_bytes() == 1);      // the 0xFF only
+}
+
+TEST_CASE("package_preproc - modbus: response split across two calls", "[package_preproc]")
+{
+    MbCtx ctx;
+    mmbkpp::stream::package_preproc pp(&ctx);
+    mb_setup(pp);
+
+    const auto resp = mb_response(0x01, 0x03, { 0x00, 0x0A, 0x00, 0x0B });
+    REQUIRE(resp.size() == 9);
+
+    const std::vector<uint8_t> part1(resp.begin(), resp.begin() + 5);
+    const std::vector<uint8_t> part2(resp.begin() + 5, resp.end());
+
+    mb_feed(pp, part1);
+    REQUIRE(ctx.frames.empty());
+
+    mb_feed(pp, part2);
+    REQUIRE(ctx.frames.size() == 1);
+    REQUIRE(mb_same(ctx.frames[0], resp));
+}
+
+TEST_CASE("package_preproc - modbus: response split at every possible offset", "[package_preproc]")
+{
+    const auto resp = mb_response(0x01, 0x03, { 0x00, 0x0A, 0x00, 0x0B, 0x00, 0x0C });
+    REQUIRE(resp.size() == 11);
+
+    for (size_t cut = 1; cut < resp.size(); ++cut)
+    {
+        MbCtx ctx;
+        mmbkpp::stream::package_preproc pp(&ctx);
+        mb_setup(pp);
+
+        const std::vector<uint8_t> head_part(resp.begin(), resp.begin() + cut);
+        const std::vector<uint8_t> tail_part(resp.begin() + cut, resp.end());
+
+        mb_feed(pp, head_part);
+        (void)pp.poll(k_now);
+        mb_feed(pp, tail_part);
+        (void)pp.poll(k_now);
+
+        INFO("cut = " << cut);
+        REQUIRE(ctx.frames.size() == 1);
+        REQUIRE(mb_same(ctx.frames[0], resp));
+    }
+}
+
+TEST_CASE("package_preproc - modbus: exception response", "[package_preproc]")
+{
+    MbCtx ctx;
+    mmbkpp::stream::package_preproc pp(&ctx);
+    mb_setup(pp);
+
+    const auto ex = mb_exception(0x01, 0x03, 0x02);   // illegal data address
+    REQUIRE(ex.size() == 5);
+    REQUIRE(ex[1] == 0x83);
+
+    mb_feed(pp, ex);
+
+    REQUIRE(ctx.frames.size() == 1);
+    REQUIRE(mb_same(ctx.frames[0], ex));
+}
+
+TEST_CASE("package_preproc - modbus: fixed length write response", "[package_preproc]")
+{
+    MbCtx ctx;
+    mmbkpp::stream::package_preproc pp(&ctx);
+    mb_setup(pp);
+
+    // 0x06 echo: addr, func, reg_hi, reg_lo, val_hi, val_lo, crc
+    const auto echo = mb_frame(0x01, 0x06, { 0x00, 0x01, 0x00, 0x7B });
+    REQUIRE(echo.size() == 8);
+
+    mb_feed(pp, echo);
+
+    REQUIRE(ctx.frames.size() == 1);
+    REQUIRE(mb_same(ctx.frames[0], echo));
+}
+
+TEST_CASE("package_preproc - modbus: long response with 40 data bytes", "[package_preproc]")
+{
+    MbCtx ctx;
+    mmbkpp::stream::package_preproc pp(&ctx);
+    mb_setup(pp);
+
+    std::vector<uint8_t> data;
+    for (int i = 0; i < 40; ++i)
+        data.push_back(uint8_t(i));
+
+    const auto long_resp = mb_response(0x01, 0x03, data);
+    REQUIRE(long_resp.size() == 45);
+
+    // arrive in three pieces, at offsets that are not frame boundaries
+    const std::vector<uint8_t> p1(long_resp.begin(), long_resp.begin() + 7);
+    const std::vector<uint8_t> p2(long_resp.begin() + 7, long_resp.begin() + 30);
+    const std::vector<uint8_t> p3(long_resp.begin() + 30, long_resp.end());
+
+    mb_feed(pp, p1);
+    (void)pp.poll(k_now);
+    mb_feed(pp, p2);
+    (void)pp.poll(k_now);
+    mb_feed(pp, p3);
+    (void)pp.poll(k_now);
+
+    REQUIRE(ctx.frames.size() == 1);
+    REQUIRE(mb_same(ctx.frames[0], long_resp));
+}
+
+TEST_CASE("package_preproc - modbus: data contains the address and function bytes", "[package_preproc]")
+{
+    MbCtx ctx;
+    mmbkpp::stream::package_preproc pp(&ctx);
+    mb_setup(pp);
+
+    // the payload looks like the start of another frame
+    const auto resp = mb_response(0x01, 0x03, { 0x01, 0x03, 0x01, 0x03 });
+    REQUIRE(resp.size() == 9);
+
+    mb_feed(pp, resp);
+
+    REQUIRE(ctx.frames.size() == 1);
+    REQUIRE(mb_same(ctx.frames[0], resp));
+}
+
+TEST_CASE("package_preproc - modbus: stream of mixed responses fed one byte at a time", "[package_preproc]")
+{
+    MbCtx ctx;
+    mmbkpp::stream::package_preproc pp(&ctx);
+    mb_setup(pp);
+
+    const auto r1 = mb_response(0x01, 0x03, { 0x00, 0x0A, 0x00, 0x0B });
+    const auto r2 = mb_exception(0x01, 0x04, 0x03);
+    const auto r3 = mb_frame(0x01, 0x06, { 0x00, 0x02, 0x00, 0x64 });
+
+    std::vector<uint8_t> stream = r1;
+    stream.insert(stream.end(), r2.begin(), r2.end());
+    stream.insert(stream.end(), r3.begin(), r3.end());
+
+    for (uint8_t b : stream)
+    {
+        const std::vector<uint8_t> one{ b };
+        mb_feed(pp, one);
+        (void)pp.poll(k_now);
+    }
+
+    REQUIRE(ctx.frames.size() == 3);
+    REQUIRE(mb_same(ctx.frames[0], r1));
+    REQUIRE(mb_same(ctx.frames[1], r2));
+    REQUIRE(mb_same(ctx.frames[2], r3));
+}
+
+TEST_CASE("package_preproc - modbus: byte at a time with a stray byte between responses", "[package_preproc]")
+{
+    MbCtx ctx;
+    mmbkpp::stream::package_preproc pp(&ctx);
+    mb_setup(pp);
+
+    const auto r1 = mb_response(0x01, 0x03, { 0x00, 0x0A, 0x00, 0x0B });
+    const auto r2 = mb_response(0x01, 0x03, { 0x00, 0x14, 0x00, 0x15 });
+
+    std::vector<uint8_t> stream = r1;
+    stream.push_back(0xFF);                 // one byte of line noise
+    stream.insert(stream.end(), r2.begin(), r2.end());
+
+    for (uint8_t b : stream)
+    {
+        const std::vector<uint8_t> one{ b };
+        mb_feed(pp, one);
+        (void)pp.poll(k_now);
+    }
+
+    REQUIRE(ctx.frames.size() == 2);
+    REQUIRE(mb_same(ctx.frames[0], r1));
+    REQUIRE(mb_same(ctx.frames[1], r2));
 }
