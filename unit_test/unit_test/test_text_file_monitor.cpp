@@ -320,3 +320,126 @@ TEST_CASE("txtfile_monitor - directory start failure leaves no half state", "[tx
     REQUIRE(m.start() == 0);
     REQUIRE(m.stop() == 0);
 }
+
+// ---------------------------------------------------------------------------
+// R06-A: documented contract - start() does not parse content that already
+// exists; the first change_cb fires on the first change.
+// ---------------------------------------------------------------------------
+TEST_CASE("txtfile_monitor - start() does not parse existing content", "[txtfile_monitor]")
+{
+    MonitorTempDir tmp;
+    auto filepath = tmp.path / "preexisting.txt";
+
+    {
+        std::ofstream ofs(filepath.native());
+        ofs << "already here";
+    }
+
+    Monitor m;
+    m.set_filepath(to_mm(filepath));
+    m.set_parse_callback([](const memepp::string_view& data, std::shared_ptr<MonitorDoc>& doc) -> int {
+        doc->content = std::string(data.data(), data.size());
+        return 1;
+    });
+
+    std::atomic<int> change_count{0};
+    m.set_change_callback("counting", [&](const std::shared_ptr<MonitorDoc>&) {
+        ++change_count;
+    });
+
+    REQUIRE(m.start() == 0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+    m.stop();
+
+    REQUIRE(change_count.load() == 0);
+}
+
+// ---------------------------------------------------------------------------
+// R06-B: set_filepath() on a running monitor re-hooks the watch and parses the
+// new file once; the previous file stops being watched.
+// ---------------------------------------------------------------------------
+TEST_CASE("txtfile_monitor - set_filepath re-hooks the watch onto the new file", "[txtfile_monitor]")
+{
+    MonitorTempDir tmp;
+    auto first  = tmp.path / "switch_first.txt";
+    auto second = tmp.path / "switch_second.txt";
+
+    {
+        std::ofstream ofs(first.native());
+        ofs << "FIRST";
+    }
+    {
+        std::ofstream ofs(second.native());
+        ofs << "SECOND";
+    }
+
+    Monitor m;
+    m.set_filepath(to_mm(first));
+    m.set_parse_callback([](const memepp::string_view& data, std::shared_ptr<MonitorDoc>& doc) -> int {
+        doc->content = std::string(data.data(), data.size());
+        return 1;
+    });
+
+    std::atomic<int> change_count{0};
+    std::string last_content;
+    std::mutex content_mutex;
+
+    m.set_change_callback("switching", [&](const std::shared_ptr<MonitorDoc>& doc) {
+        std::lock_guard<std::mutex> lk(content_mutex);
+        last_content = doc->content;
+        ++change_count;
+    });
+
+    REQUIRE(m.start() == 0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+
+    // Switch while running: the new file is parsed once, without a change.
+    m.set_filepath(to_mm(second));
+
+    const int max_wait_ms = 2000;
+    const int step_ms     = 50;
+
+    int waited = 0;
+    while (change_count.load() == 0 && waited < max_wait_ms) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(step_ms));
+        waited += step_ms;
+    }
+
+    const int after_switch = change_count.load();
+
+    // The previous file must no longer be watched ...
+    {
+        std::ofstream ofs(first.native(), std::ios::trunc);
+        ofs << "FIRST-changed";
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(800));
+    const int after_old_change = change_count.load();
+
+    // ... while the new one is.
+    {
+        std::ofstream ofs(second.native(), std::ios::trunc);
+        ofs << "SECOND-changed";
+    }
+
+    waited = 0;
+    while (change_count.load() == after_old_change && waited < max_wait_ms) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(step_ms));
+        waited += step_ms;
+    }
+    const int after_new_change = change_count.load();
+
+    // Stop before asserting: a failed REQUIRE must not leave a running monitor
+    // behind (the destructor does not stop it).
+    m.stop();
+
+    std::string seen_content;
+    {
+        std::lock_guard<std::mutex> lk(content_mutex);
+        seen_content = last_content;
+    }
+
+    REQUIRE(after_switch >= 1);                        // switch parsed the new file
+    REQUIRE(after_old_change == after_switch);         // old file no longer watched
+    REQUIRE(after_new_change > after_old_change);      // new file is watched
+    REQUIRE(seen_content == "SECOND-changed");
+}

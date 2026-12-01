@@ -6,6 +6,7 @@
 #include <functional>
 #include <mutex>
 #include <thread>
+#include <fstream>
 
 #include <memepp/string.hpp>
 #include <memepp/string_view.hpp>
@@ -46,6 +47,16 @@ namespace mmbkpp::app {
     //! - start() after an external stop reuses the same loop; pass the same
     //!   uv_loop_t* again. Starting with a different loop, or with the internal
     //!   flavour, returns -1 until the monitor is destroyed.
+    //!
+    //! File contents:
+    //! - start() does NOT parse the file that already exists; the first
+    //!   change_cb fires on the first change after the watch is installed.
+    //! - set_filepath() on a running monitor re-hooks the watch onto the new
+    //!   path and parses that file once, so callbacks stop reporting the
+    //!   previous file. Both happen on the loop thread, like every callback.
+    //!
+    //! These two are deliberately different: at start nothing has been parsed
+    //! yet, while after a path change the previously parsed object is stale.
     template<typename _Object>
     struct txtfile_monitor
     {
@@ -91,8 +102,10 @@ namespace mmbkpp::app {
         std::shared_ptr<parse_cb>  parse_callback_;
         std::shared_ptr<default_cb> default_callback_;
 		std::shared_ptr<uvw::AsyncHandle> async_stop_;
+		std::shared_ptr<uvw::AsyncHandle> async_path_;
 		std::shared_ptr<uvw::FileReq> file_;
 		std::shared_ptr<uvw::FsEventHandle> fs_ev_;
+		memepp::string pending_filepath_;
     };
 
     template<typename _Object>
@@ -114,9 +127,23 @@ namespace mmbkpp::app {
         std::unique_lock<std::mutex> locker(mutex_);
         if (filepath_ == _filepath)
             return;
+
         filepath_ = _filepath;
+
+        if (loop_ == nullptr)
+        {
+            // Not started yet: the next start() picks the new path up.
+            return;
+        }
+
+        // The watch handle belongs to the loop thread, so the re-hook is
+        // handed over instead of being performed on the caller's thread.
+        pending_filepath_ = _filepath;
+        auto post = async_path_;
         locker.unlock();
-        __on_filepath_changed();
+
+        if (post != nullptr)
+            post->send();
     }
 
     template<typename _Object>
@@ -191,6 +218,12 @@ namespace mmbkpp::app {
                 __on_stop(_handle);
             });
 
+            async_path_ = loop_->resource<uvw::AsyncHandle>();
+            async_path_->on<uvw::AsyncEvent>([this](const uvw::AsyncEvent&, uvw::AsyncHandle&)
+            {
+                __on_filepath_changed();
+            });
+
             fs_ev_ = loop_->resource<uvw::FsEventHandle>();
             fs_ev_->on<uvw::FsEventEvent>([this](const uvw::FsEventEvent& _ev, uvw::FsEventHandle& _h) 
             {
@@ -213,8 +246,10 @@ namespace mmbkpp::app {
                     loop_->run();
                 });
             }
-            
-            __read_file_once();
+
+            // Deliberately NOT reading the file here: start() does not parse
+            // content that already exists, the first change_cb fires on the
+            // first change. See the class comment for the contract.
         }
         catch (...) {
             // Any failure after the loop was created must restore the initial
@@ -241,6 +276,10 @@ namespace mmbkpp::app {
             if (async_stop_ != nullptr) {
                 async_stop_->close();
                 async_stop_.reset();
+            }
+            if (async_path_ != nullptr) {
+                async_path_->close();
+                async_path_.reset();
             }
             loop_ = nullptr;
             internal_loop_ = false;
@@ -305,10 +344,52 @@ namespace mmbkpp::app {
         }
     }
     
+    // Runs on the loop thread, posted by set_filepath().
     template<typename _Object>
     void txtfile_monitor<_Object>::__on_filepath_changed()
     {
-        
+        memepp::string path;
+        {
+            std::lock_guard<std::mutex> locker(mutex_);
+            if (loop_ == nullptr || pending_filepath_.empty())
+                return;
+            path = pending_filepath_;
+            pending_filepath_.reset();
+        }
+
+        // Retire the old watch and any read still in flight. This callback owns
+        // the loop thread, which is the thread these handles belong to.
+        if (fs_ev_ != nullptr) {
+            fs_ev_->stop();
+            fs_ev_->close();
+            fs_ev_.reset();
+        }
+        if (file_ != nullptr) {
+            file_->close();
+            file_.reset();
+        }
+
+        __check_exist_and_create(path);
+
+        auto native = mm_to<std::string>(path);
+        fs_ev_ = loop_->resource<uvw::FsEventHandle>();
+        fs_ev_->on<uvw::FsEventEvent>([this](const uvw::FsEventEvent& _ev, uvw::FsEventHandle& _h)
+        {
+            __on_fs_event(_ev, _h);
+        });
+        fs_ev_->on<uvw::ErrorEvent>([this](const uvw::ErrorEvent&, uvw::FsEventHandle&)
+        {
+        });
+
+#ifdef MMBKPP_WRAP_UVW_3_0_DISABLED
+        fs_ev_->start(native, uvw::FsEventHandle::Event::STAT);
+#else
+        fs_ev_->start(native, uvw::fs_event_handle::event_flags::STAT);
+#endif
+
+        // The previous object belongs to the previous file, so parse the new
+        // one now instead of leaving stale data behind until its first change.
+        __read_file_once();
     }
 
     template<typename _Object>
@@ -333,6 +414,14 @@ namespace mmbkpp::app {
             async_stop_->close();
             async_stop_.reset();
         }
+
+        if (async_path_ != nullptr) {
+            async_path_->close();
+            async_path_.reset();
+        }
+        // A path change posted just before stop must not be applied to a loop
+        // that is being torn down.
+        pending_filepath_.reset();
 
         // The loop reference is released only after the handles were closed.
         // For an internal loop the owner thread is still inside run(); the
@@ -454,10 +543,40 @@ namespace mmbkpp::app {
         }
     }
 
+    // Synchronous on purpose: only called from __on_filepath_changed(), i.e.
+    // already on the loop thread, so the callback thread contract holds.
     template<typename _Object>
     void txtfile_monitor<_Object>::__read_file_once()
     {
-        // TODO
+        memepp::string path;
+        uint32_t max_size = 0;
+        {
+            std::lock_guard<std::mutex> locker(mutex_);
+            path = filepath_;
+            max_size = max_file_size_;
+        }
+        if (path.empty())
+            return;
+
+        auto native = mm_to<std::string>(path);
+
+        std::error_code ec;
+        const auto size = ghc::filesystem::file_size(native, ec);
+        if (ec || size > uint64_t(max_size))
+            return;
+
+        std::ifstream ifs(native, std::ios::binary);
+        if (!ifs)
+            return;
+
+        std::string content(size_t(size), '\0');
+        if (size > 0)
+            ifs.read(&content[0], std::streamsize(size));
+        if (!ifs && !ifs.eof())
+            return;
+        content.resize(size_t(ifs.gcount()));
+
+        __on_file_changed(mm_view(content.data(), mmint_t(content.size())));
     }
 
 };
