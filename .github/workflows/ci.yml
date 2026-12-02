@@ -74,6 +74,7 @@ jobs:
         run: ctest --test-dir build -E tests_not_configured --output-on-failure
       - name: Diagnose abort (runs only when the tests fail)
         if: failure()
+        shell: bash
         run: |
           # Mirror everything into the job summary page so it is easy to read.
           exec > >(tee -a "$GITHUB_STEP_SUMMARY") 2>&1
@@ -130,6 +131,7 @@ jobs:
         run: ctest --test-dir build -E tests_not_configured --output-on-failure
       - name: Diagnose abort (runs only when the tests fail)
         if: failure()
+        shell: bash
         run: |
           # Mirror everything into the job summary page so it is easy to read.
           exec > >(tee -a "$GITHUB_STEP_SUMMARY") 2>&1
