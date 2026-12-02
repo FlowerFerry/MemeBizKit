@@ -88,15 +88,31 @@ jobs:
           if [ -z "$EMU" ]; then EMU=/usr/bin/qemu-arm; fi
           echo "emulator: $EMU"
 
-          echo "=== single failing case, syscalls traced ==="
-          QEMU_STRACE=1 "$EMU" "$BIN" "txtfile - auto_create=true*" > /tmp/one.log 2>&1
-          echo "single_exit=$?"
-          tail -50 /tmp/one.log
+          # GitHub runs "run:" blocks with bash -e; the guest aborting must not
+          # kill the whole step before the log is printed.
+          set +e
 
-          echo "=== all txtfile cases ==="
-          "$EMU" "$BIN" "txtfile*" > /tmp/all.log 2>&1
-          echo "txtfile_exit=$?"
-          tail -25 /tmp/all.log
+          run_case() {
+            echo "=== case: $1 ==="
+            QEMU_STRACE=1 "$EMU" "$BIN" "$1" > /tmp/case.log 2>&1
+            rc=$?
+            echo "exit=$rc"
+            if [ "$rc" -ne 0 ]; then
+              echo "--- syscalls (tail) ---"
+              tail -40 /tmp/case.log
+            fi
+          }
+
+          run_case "txtfile - auto_create=true*"
+          run_case "*save leaves no temporary file*"
+          run_case "*save keeps the target*"
+          run_case "*save then load round-trips*"
+
+          echo "=== everything except the crashing case ==="
+          QEMU_STRACE=1 "$EMU" "$BIN" "~*auto_create=true*" > /tmp/rest.log 2>&1
+          rc=$?
+          echo "rest_exit=$rc"
+          tail -20 /tmp/rest.log
 
   linux-gcc-armv7l:
     runs-on: ubuntu-latest
@@ -126,15 +142,31 @@ jobs:
           if [ -z "$EMU" ]; then EMU=/usr/bin/qemu-arm; fi
           echo "emulator: $EMU"
 
-          echo "=== single failing case, syscalls traced ==="
-          QEMU_STRACE=1 "$EMU" "$BIN" "txtfile - auto_create=true*" > /tmp/one.log 2>&1
-          echo "single_exit=$?"
-          tail -50 /tmp/one.log
+          # GitHub runs "run:" blocks with bash -e; the guest aborting must not
+          # kill the whole step before the log is printed.
+          set +e
 
-          echo "=== all txtfile cases ==="
-          "$EMU" "$BIN" "txtfile*" > /tmp/all.log 2>&1
-          echo "txtfile_exit=$?"
-          tail -25 /tmp/all.log
+          run_case() {
+            echo "=== case: $1 ==="
+            QEMU_STRACE=1 "$EMU" "$BIN" "$1" > /tmp/case.log 2>&1
+            rc=$?
+            echo "exit=$rc"
+            if [ "$rc" -ne 0 ]; then
+              echo "--- syscalls (tail) ---"
+              tail -40 /tmp/case.log
+            fi
+          }
+
+          run_case "txtfile - auto_create=true*"
+          run_case "*save leaves no temporary file*"
+          run_case "*save keeps the target*"
+          run_case "*save then load round-trips*"
+
+          echo "=== everything except the crashing case ==="
+          QEMU_STRACE=1 "$EMU" "$BIN" "~*auto_create=true*" > /tmp/rest.log 2>&1
+          rc=$?
+          echo "rest_exit=$rc"
+          tail -20 /tmp/rest.log
 
   android-aarch64:
     runs-on: ubuntu-latest
