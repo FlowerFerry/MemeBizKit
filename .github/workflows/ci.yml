@@ -16,7 +16,7 @@ jobs:
       - name: Build
         run: cmake --build build --config Release
       - name: Test
-        run: ctest --test-dir build -C Release --output-on-failure
+        run: ctest --test-dir build -C Release -E tests_not_configured --output-on-failure
 
   win-msvc-x86:
     runs-on: windows-latest
@@ -27,7 +27,7 @@ jobs:
       - name: Build
         run: cmake --build build --config Release
       - name: Test
-        run: ctest --test-dir build -C Release --output-on-failure
+        run: ctest --test-dir build -C Release -E tests_not_configured --output-on-failure
 
   linux-gcc-x64:
     runs-on: ubuntu-latest
@@ -40,7 +40,7 @@ jobs:
       - name: Build
         run: cmake --build build
       - name: Test
-        run: ctest --test-dir build --output-on-failure
+        run: ctest --test-dir build -E tests_not_configured --output-on-failure
       - name: Run i18n extractor tests
         run: python3 -m unittest discover -s tools/i18n/tests -v
 
@@ -58,7 +58,7 @@ jobs:
       - name: Build
         run: cmake --build build
       - name: Test
-        run: ctest --test-dir build --output-on-failure
+        run: ctest --test-dir build -E tests_not_configured --output-on-failure
 
   linux-gcc-aarch64:
     runs-on: ubuntu-latest
@@ -67,9 +67,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Configure
-        run: cmake -B build -S unit_test/unit_test -DCMAKE_BUILD_TYPE=Release
+        run: cmake -B build -S unit_test -DCMAKE_BUILD_TYPE=Release
       - name: Build
         run: cmake --build build
+      - name: Test
+        run: ctest --test-dir build -E tests_not_configured --output-on-failure
 
   linux-gcc-armv7l:
     runs-on: ubuntu-latest
@@ -78,9 +80,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Configure
-        run: cmake -B build -S unit_test/unit_test -DCMAKE_BUILD_TYPE=Release
+        run: cmake -B build -S unit_test -DCMAKE_BUILD_TYPE=Release
       - name: Build
         run: cmake --build build
+      - name: Test
+        run: ctest --test-dir build -E tests_not_configured --output-on-failure
 
   android-aarch64:
     runs-on: ubuntu-latest

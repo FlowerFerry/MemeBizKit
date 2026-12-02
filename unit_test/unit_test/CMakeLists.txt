@@ -348,3 +348,7 @@ add_custom_command(
         $<TARGET_FILE:${MEMESTRING_PROJECT_NAME}>
         $<TARGET_FILE_DIR:${PROJECT_NAME}>
 )
+
+# Register the suite with CTest, otherwise "ctest" only sees the placeholder
+# test that the MemeString dependency adds when its own tests are disabled.
+add_test(NAME unit_test COMMAND unit_test)
