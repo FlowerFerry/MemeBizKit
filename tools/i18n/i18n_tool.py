@@ -10,6 +10,7 @@ Usage:
 """
 
 import argparse
+import copy
 import json
 import os
 import sys
@@ -47,7 +48,7 @@ DEFAULT_CONFIG = {
 
 def load_config(config_path):
     """Load configuration file and merge with defaults."""
-    config = DEFAULT_CONFIG.copy()
+    config = copy.deepcopy(DEFAULT_CONFIG)
     if config_path and os.path.exists(config_path):
         with open(config_path, "r", encoding="utf-8") as f:
             user_config = json.load(f)
