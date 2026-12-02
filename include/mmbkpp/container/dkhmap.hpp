@@ -99,7 +99,7 @@ namespace container {
             return maps_.find(_Keyval);
         }
 
-        inline iterator erase(const key_type& _Keyval) noexcept
+        inline iterator erase(const key_type& _Keyval)
         {
             auto it = maps_.find(_Keyval);
             if (it != maps_.end()) {
@@ -109,7 +109,7 @@ namespace container {
             return it;
         }
 
-        inline iterator insert(const key_type& _Keyval, const _Value& _Val) noexcept
+        inline iterator insert(const key_type& _Keyval, const _Value& _Val)
         {
             auto it = maps_.insert({ _Keyval, _Val });
             if (it.second) {
@@ -121,7 +121,7 @@ namespace container {
             return it.first;
         }
 
-        inline iterator insert(const _FKty& _Keyval1, const _SKty& _Keyval2, const _Value& _Val) noexcept
+        inline iterator insert(const _FKty& _Keyval1, const _SKty& _Keyval2, const _Value& _Val)
         {
             key_type keyval = { _Keyval1, _Keyval2 };
             auto it = maps_.insert({ keyval, _Val });
