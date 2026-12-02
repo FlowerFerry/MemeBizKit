@@ -79,12 +79,24 @@ jobs:
           BIN=$(find build -type f -name unit_test -perm -u+x | head -1)
           echo "binary: $BIN"
           file "$BIN" || true
-          echo "=== single failing case ==="
-          "$BIN" "txtfile - auto_create=true*" ; echo "single_exit=$?"
-          echo "=== all txtfile cases, syscalls traced ==="
-          QEMU_STRACE=1 "$BIN" "txtfile*" > /tmp/case.log 2>&1
+
+          # A plain exec fails with ENOEXEC: this is a cross build, the test has
+          # to run through qemu. Take the exact emulator ctest uses.
+          echo "=== generated test command ==="
+          grep -rh "add_test" build --include=CTestTestfile.cmake | head -3 || true
+          EMU=$(grep -rhoE "/[A-Za-z0-9_./-]*qemu[A-Za-z0-9_.-]*" build --include=CTestTestfile.cmake | head -1)
+          if [ -z "$EMU" ]; then EMU=/usr/bin/qemu-arm; fi
+          echo "emulator: $EMU"
+
+          echo "=== single failing case, syscalls traced ==="
+          QEMU_STRACE=1 "$EMU" "$BIN" "txtfile - auto_create=true*" > /tmp/one.log 2>&1
+          echo "single_exit=$?"
+          tail -50 /tmp/one.log
+
+          echo "=== all txtfile cases ==="
+          "$EMU" "$BIN" "txtfile*" > /tmp/all.log 2>&1
           echo "txtfile_exit=$?"
-          tail -60 /tmp/case.log
+          tail -25 /tmp/all.log
 
   linux-gcc-armv7l:
     runs-on: ubuntu-latest
@@ -105,12 +117,24 @@ jobs:
           BIN=$(find build -type f -name unit_test -perm -u+x | head -1)
           echo "binary: $BIN"
           file "$BIN" || true
-          echo "=== single failing case ==="
-          "$BIN" "txtfile - auto_create=true*" ; echo "single_exit=$?"
-          echo "=== all txtfile cases, syscalls traced ==="
-          QEMU_STRACE=1 "$BIN" "txtfile*" > /tmp/case.log 2>&1
+
+          # A plain exec fails with ENOEXEC: this is a cross build, the test has
+          # to run through qemu. Take the exact emulator ctest uses.
+          echo "=== generated test command ==="
+          grep -rh "add_test" build --include=CTestTestfile.cmake | head -3 || true
+          EMU=$(grep -rhoE "/[A-Za-z0-9_./-]*qemu[A-Za-z0-9_.-]*" build --include=CTestTestfile.cmake | head -1)
+          if [ -z "$EMU" ]; then EMU=/usr/bin/qemu-arm; fi
+          echo "emulator: $EMU"
+
+          echo "=== single failing case, syscalls traced ==="
+          QEMU_STRACE=1 "$EMU" "$BIN" "txtfile - auto_create=true*" > /tmp/one.log 2>&1
+          echo "single_exit=$?"
+          tail -50 /tmp/one.log
+
+          echo "=== all txtfile cases ==="
+          "$EMU" "$BIN" "txtfile*" > /tmp/all.log 2>&1
           echo "txtfile_exit=$?"
-          tail -60 /tmp/case.log
+          tail -25 /tmp/all.log
 
   android-aarch64:
     runs-on: ubuntu-latest
