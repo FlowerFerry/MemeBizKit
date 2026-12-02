@@ -11,6 +11,7 @@ Usage:
 
 import argparse
 import copy
+import fnmatch
 import json
 import os
 import sys
@@ -61,9 +62,40 @@ def load_config(config_path):
     return config
 
 
+def _is_excluded(rel_path, patterns):
+    """True when a relative path (file or directory) matches an exclude pattern.
+
+    fnmatch alone cannot express "the first component may be the excluded one":
+    the pattern "**/deps/**" becomes ".*/deps/.*", so a top level "deps" never
+    matches. Here the leading "**/" and the trailing "/**" are dropped and every
+    path component is tested, so a pattern also covers whole subtrees.
+    """
+    rel = os.path.normpath(rel_path).replace("\\", "/")
+    if rel in ("", "."):
+        return False
+
+    parts = rel.split("/")
+    for pattern in patterns:
+        core = pattern.replace("\\", "/")
+        if core.endswith("/**"):
+            core = core[:-3]
+        if core.startswith("**/"):
+            core = core[3:]
+        if not core:
+            continue
+
+        if "/" in core:
+            # Multi component pattern: compare against the whole path.
+            if rel == core or rel.startswith(core + "/") or fnmatch.fnmatch(rel, core):
+                return True
+        elif any(fnmatch.fnmatch(part, core) for part in parts):
+            return True
+
+    return False
+
+
 def collect_files(config, base_dir="."):
     """Collect source files to scan."""
-    import fnmatch
 
     sources = config.get("sources", ["."])
     exclude = config.get("exclude", [])
@@ -76,21 +108,21 @@ def collect_files(config, base_dir="."):
             files.append(src_path)
         elif os.path.isdir(src_path):
             for root, dirs, filenames in os.walk(src_path):
-                # Apply exclusion rules
                 rel_root = os.path.relpath(root, base_dir)
-                skip = False
-                for pattern in exclude:
-                    if fnmatch.fnmatch(rel_root, pattern):
-                        skip = True
-                        break
-                if skip:
-                    continue
+
+                # Prune the excluded subtrees: skipping only the files of a
+                # directory would still walk into its children.
+                dirs[:] = [d for d in dirs
+                           if not _is_excluded(os.path.join(rel_root, d), exclude)]
 
                 for fname in filenames:
                     ext = os.path.splitext(fname)[1].lower()
-                    if ext in extensions:
-                        full_path = os.path.join(root, fname)
-                        files.append(full_path)
+                    if ext not in extensions:
+                        continue
+                    if _is_excluded(os.path.join(rel_root, fname), exclude):
+                        continue
+                    full_path = os.path.join(root, fname)
+                    files.append(full_path)
 
     return files
 
