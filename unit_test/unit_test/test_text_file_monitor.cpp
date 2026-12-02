@@ -9,9 +9,11 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <fstream>
 #include <mutex>
 #include <string>
+#include <system_error>
 #include <thread>
 
 // ---------------------------------------------------------------------------
@@ -41,7 +43,13 @@ struct MonitorTempDir
 
     ~MonitorTempDir()
     {
-        ghc::filesystem::remove_all(path);
+        // Same as TempDir in test_text_file.cpp: never throw from a destructor.
+        std::error_code ec;
+        ghc::filesystem::remove_all(path, ec);
+        if (ec) {
+            std::fprintf(stderr, "[MonitorTempDir] cleanup failed for '%s': %s\n",
+                         path.string().c_str(), ec.message().c_str());
+        }
     }
 };
 

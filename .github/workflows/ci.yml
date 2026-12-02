@@ -75,18 +75,18 @@ jobs:
       - name: Diagnose abort (runs only when the tests fail)
         if: failure()
         run: |
-          set -x
+          # Mirror everything into the job summary page so it is easy to read.
+          exec > >(tee -a "$GITHUB_STEP_SUMMARY") 2>&1
           BIN=$(find build -type f -name unit_test -perm -u+x | head -1)
           echo "binary: $BIN"
           file "$BIN" || true
 
           # A plain exec fails with ENOEXEC: this is a cross build, the test has
           # to run through qemu. Take the exact emulator ctest uses.
-          echo "=== generated test command ==="
-          grep -rh "add_test" build --include=CTestTestfile.cmake | head -3 || true
           EMU=$(grep -rhoE "/[A-Za-z0-9_./-]*qemu[A-Za-z0-9_.-]*" build --include=CTestTestfile.cmake | head -1)
           if [ -z "$EMU" ]; then EMU=/usr/bin/qemu-arm; fi
           echo "emulator: $EMU"
+          echo
 
           # GitHub runs "run:" blocks with bash -e; the guest aborting must not
           # kill the whole step before the log is printed.
@@ -98,8 +98,10 @@ jobs:
             rc=$?
             echo "exit=$rc"
             if [ "$rc" -ne 0 ]; then
-              echo "--- syscalls (tail) ---"
-              tail -40 /tmp/case.log
+              echo "--- syscalls that failed ---"
+              grep -E "= -1 " /tmp/case.log | tail -15
+              echo "--- guest output (last 15 lines) ---"
+              grep -vE "^[0-9]+ " /tmp/case.log | tail -15
             fi
           }
 
@@ -129,18 +131,18 @@ jobs:
       - name: Diagnose abort (runs only when the tests fail)
         if: failure()
         run: |
-          set -x
+          # Mirror everything into the job summary page so it is easy to read.
+          exec > >(tee -a "$GITHUB_STEP_SUMMARY") 2>&1
           BIN=$(find build -type f -name unit_test -perm -u+x | head -1)
           echo "binary: $BIN"
           file "$BIN" || true
 
           # A plain exec fails with ENOEXEC: this is a cross build, the test has
           # to run through qemu. Take the exact emulator ctest uses.
-          echo "=== generated test command ==="
-          grep -rh "add_test" build --include=CTestTestfile.cmake | head -3 || true
           EMU=$(grep -rhoE "/[A-Za-z0-9_./-]*qemu[A-Za-z0-9_.-]*" build --include=CTestTestfile.cmake | head -1)
           if [ -z "$EMU" ]; then EMU=/usr/bin/qemu-arm; fi
           echo "emulator: $EMU"
+          echo
 
           # GitHub runs "run:" blocks with bash -e; the guest aborting must not
           # kill the whole step before the log is printed.
@@ -152,8 +154,10 @@ jobs:
             rc=$?
             echo "exit=$rc"
             if [ "$rc" -ne 0 ]; then
-              echo "--- syscalls (tail) ---"
-              tail -40 /tmp/case.log
+              echo "--- syscalls that failed ---"
+              grep -E "= -1 " /tmp/case.log | tail -15
+              echo "--- guest output (last 15 lines) ---"
+              grep -vE "^[0-9]+ " /tmp/case.log | tail -15
             fi
           }
 

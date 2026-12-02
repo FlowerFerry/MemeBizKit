@@ -9,6 +9,8 @@ namespace outcome = OUTCOME_V2_NAMESPACE;
 #include <mmbkpp/app/text_file.hpp>
 
 #include <ghc/filesystem.hpp>
+#include <cstdio>
+#include <system_error>
 #include <fstream>
 #include <string>
 #include <chrono>
@@ -172,7 +174,15 @@ struct TempDir
 
     ~TempDir()
     {
-        ghc::filesystem::remove_all(path);
+        // remove_all() throws on the first filesystem error, and a throw that
+        // leaves a destructor ends in std::terminate(). A leftover temp dir is
+        // not worth killing the whole test binary over.
+        std::error_code ec;
+        ghc::filesystem::remove_all(path, ec);
+        if (ec) {
+            std::fprintf(stderr, "[TempDir] cleanup failed for '%s': %s\n",
+                         path.string().c_str(), ec.message().c_str());
+        }
     }
 };
 
