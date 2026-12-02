@@ -139,7 +139,9 @@ inline void lmdb_based_id_mapper<_NumTy>::set_num_generator(const num_generator_
 template <typename _NumTy>
 inline std::tuple<memepp::string, mgpp::err> lmdb_based_id_mapper<_NumTy>::get_id(const num_t& _id) const
 {
-    auto [env, err] = __get_numstr_env();
+    auto env_pack = __get_numstr_env();
+    auto& env = std::get<0>(env_pack);
+    auto& err = std::get<1>(env_pack);
     if (MEGO_SYMBOL__UNLIKELY(!!err)) {
         return std::make_tuple(memepp::string{}, err);
     }
@@ -172,12 +174,14 @@ template <typename _NumTy>
 inline std::tuple<typename lmdb_based_id_mapper<_NumTy>::num_t, mgpp::err> 
     lmdb_based_id_mapper<_NumTy>::get_id(const memepp::buffer_view& _id) const
 {
-    auto [env, err] = __get_strnum_env();
+    auto env_pack = __get_strnum_env();
+    auto& env = std::get<0>(env_pack);
+    auto& err = std::get<1>(env_pack);
     if (MEGO_SYMBOL__UNLIKELY(!!err)) {
         return std::make_tuple(num_t(-1), err);
     }
 
-    ::MDB_val key = { size_t(_id.size()), (void*)_id.data()};
+    ::MDB_val key = { static_cast<size_t>(_id.size()), (void*)_id.data()};
     ::MDB_val val = { 0, nullptr };
 
     err = env->do_read(
@@ -209,12 +213,16 @@ inline std::tuple<typename lmdb_based_id_mapper<_NumTy>::num_t, mgpp::err>
 template <typename _NumTy>
 inline mgpp::err lmdb_based_id_mapper<_NumTy>::insert_id(const memepp::buffer_view& _str_id, const num_t& _num_id)
 {
-    auto [strnum_env, strnum_err] = __get_strnum_env();
+    auto strnum_pack = __get_strnum_env();
+    auto& strnum_env = std::get<0>(strnum_pack);
+    auto& strnum_err = std::get<1>(strnum_pack);
     if (MEGO_SYMBOL__UNLIKELY(!!strnum_err)) {
         return strnum_err;
     }
 
-    auto [numstr_env, numstr_err] = __get_numstr_env();
+    auto numstr_pack = __get_numstr_env();
+    auto& numstr_env = std::get<0>(numstr_pack);
+    auto& numstr_err = std::get<1>(numstr_pack);
     if (MEGO_SYMBOL__UNLIKELY(!!numstr_err)) {
         return numstr_err;
     }
@@ -227,7 +235,7 @@ inline mgpp::err lmdb_based_id_mapper<_NumTy>::insert_id(const memepp::buffer_vi
         key_buf[i] = (_num_id >> (i * 8)) & 0xff;
     }
 
-    ::MDB_val strnum_key = { _str_id.size(), (void*)_str_id.data() };
+    ::MDB_val strnum_key = { static_cast<size_t>(_str_id.size()), (void*)_str_id.data() };
     ::MDB_val strnum_val = { sizeof(_num_id), key_buf };
 
     ::MDB_txn* strnum_txn = nullptr;
@@ -274,7 +282,7 @@ inline mgpp::err lmdb_based_id_mapper<_NumTy>::insert_id(const memepp::buffer_vi
     }
 
     ::MDB_val numstr_key = { sizeof(_num_id), key_buf };
-    ::MDB_val numstr_val = { _str_id.size(), (void*)_str_id.data() };
+    ::MDB_val numstr_val = { static_cast<size_t>(_str_id.size()), (void*)_str_id.data() };
 
     ::MDB_txn* numstr_txn = nullptr;
     ::MDB_dbi  numstr_dbi = 0;
@@ -360,13 +368,17 @@ inline std::tuple<typename lmdb_based_id_mapper<_NumTy>::num_t, mgpp::err>
 {   
     int ec = 0;
     mgpp::err err = mgpp::err::make_ok();
-    auto [strnum_env, strnum_err] = __get_strnum_env();
+    auto strnum_pack = __get_strnum_env();
+    auto& strnum_env = std::get<0>(strnum_pack);
+    auto& strnum_err = std::get<1>(strnum_pack);
     err = strnum_err;
     if (MEGO_SYMBOL__UNLIKELY(!!err)) {
         return std::make_tuple(num_t(-1), err);
     }
 
-    auto [numstr_env, numstr_err] = __get_numstr_env();
+    auto numstr_pack = __get_numstr_env();
+    auto& numstr_env = std::get<0>(numstr_pack);
+    auto& numstr_err = std::get<1>(numstr_pack);
     err = numstr_err;
     if (MEGO_SYMBOL__UNLIKELY(!!err)) {
         return std::make_tuple(num_t(-1), err);
@@ -386,7 +398,7 @@ inline std::tuple<typename lmdb_based_id_mapper<_NumTy>::num_t, mgpp::err>
         {
             // Look the string up first: a repeat registration has to hand back
             // the num that is already stored instead of burning a new one.
-            strnum_key = ::MDB_val{ size_t(_str_id.size()), (void*)_str_id.data() };
+            strnum_key = ::MDB_val{ static_cast<size_t>(_str_id.size()), (void*)_str_id.data() };
             ::MDB_val old_val = { 0, nullptr };
             ec = ::mdb_get(_txn, _dbi, &strnum_key, &old_val);
             if (ec == 0) {
@@ -494,7 +506,7 @@ inline std::tuple<typename lmdb_based_id_mapper<_NumTy>::num_t, mgpp::err>
     }
 
     ::MDB_val numstr_key = { sizeof(num_id), strnum_buf };
-    ::MDB_val numstr_val = { size_t(_str_id.size()), (void*)_str_id.data()};
+    ::MDB_val numstr_val = { static_cast<size_t>(_str_id.size()), (void*)_str_id.data()};
 
     ::MDB_txn* numstr_txn = nullptr;
     ::MDB_dbi  numstr_dbi = 0;
@@ -589,13 +601,17 @@ inline mgpp::err lmdb_based_id_mapper<_NumTy>::remove_id(const memepp::buffer_vi
 {
     int ec = 0;
     mgpp::err err = mgpp::err::make_ok();
-    auto [strnum_env, strnum_err] = __get_strnum_env();
+    auto strnum_pack = __get_strnum_env();
+    auto& strnum_env = std::get<0>(strnum_pack);
+    auto& strnum_err = std::get<1>(strnum_pack);
     err = strnum_err;
     if (MEGO_SYMBOL__UNLIKELY(!!err)) {
         return err;
     }
 
-    auto [numstr_env, numstr_err] = __get_numstr_env();
+    auto numstr_pack = __get_numstr_env();
+    auto& numstr_env = std::get<0>(numstr_pack);
+    auto& numstr_err = std::get<1>(numstr_pack);
     err = numstr_err;
     if (MEGO_SYMBOL__UNLIKELY(!!err)) {
         return err;
@@ -606,7 +622,7 @@ inline mgpp::err lmdb_based_id_mapper<_NumTy>::remove_id(const memepp::buffer_vi
         key_buf[i] = (_num_id >> (i * 8)) & 0xff;
     }
 
-    ::MDB_val strnum_key = { size_t(_str_id.size()), (void*)_str_id.data() };
+    ::MDB_val strnum_key = { static_cast<size_t>(_str_id.size()), (void*)_str_id.data() };
     ::MDB_val strnum_val = { sizeof(_num_id), key_buf };
 
     ::MDB_txn* strnum_txn = nullptr;
