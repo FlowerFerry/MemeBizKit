@@ -72,6 +72,19 @@ jobs:
         run: cmake --build build
       - name: Test
         run: ctest --test-dir build -E tests_not_configured --output-on-failure
+      - name: Diagnose abort (runs only when the tests fail)
+        if: failure()
+        run: |
+          set -x
+          BIN=$(find build -type f -name unit_test -perm -u+x | head -1)
+          echo "binary: $BIN"
+          file "$BIN" || true
+          echo "=== single failing case ==="
+          "$BIN" "txtfile - auto_create=true*" ; echo "single_exit=$?"
+          echo "=== all txtfile cases, syscalls traced ==="
+          QEMU_STRACE=1 "$BIN" "txtfile*" > /tmp/case.log 2>&1
+          echo "txtfile_exit=$?"
+          tail -60 /tmp/case.log
 
   linux-gcc-armv7l:
     runs-on: ubuntu-latest
@@ -85,6 +98,19 @@ jobs:
         run: cmake --build build
       - name: Test
         run: ctest --test-dir build -E tests_not_configured --output-on-failure
+      - name: Diagnose abort (runs only when the tests fail)
+        if: failure()
+        run: |
+          set -x
+          BIN=$(find build -type f -name unit_test -perm -u+x | head -1)
+          echo "binary: $BIN"
+          file "$BIN" || true
+          echo "=== single failing case ==="
+          "$BIN" "txtfile - auto_create=true*" ; echo "single_exit=$?"
+          echo "=== all txtfile cases, syscalls traced ==="
+          QEMU_STRACE=1 "$BIN" "txtfile*" > /tmp/case.log 2>&1
+          echo "txtfile_exit=$?"
+          tail -60 /tmp/case.log
 
   android-aarch64:
     runs-on: ubuntu-latest
