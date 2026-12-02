@@ -4,6 +4,9 @@
 
 #include <unordered_map>
 #include <type_traits>
+#include <functional>
+#include <stdexcept>
+#include <utility>
 
 /**
  * @file nested_hmap.hpp

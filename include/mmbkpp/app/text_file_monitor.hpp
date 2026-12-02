@@ -7,6 +7,9 @@
 #include <mutex>
 #include <thread>
 #include <fstream>
+#include <string>
+#include <system_error>
+#include <unordered_map>
 
 #include <memepp/string.hpp>
 #include <memepp/string_view.hpp>
