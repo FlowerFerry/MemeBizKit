@@ -6,6 +6,12 @@
 #include <mego/util/get_temp_path.h>
 #include <mego/fs/dir.h>
 #include <mego/hardware/disk/disk.h>
+#include <mego/predef/os/linux.h>
+
+#if MEGO_OS__LINUX__AVAILABLE
+#   include <unistd.h>
+#   include <fcntl.h>
+#endif
 
 #include "sqlite3_hdl.hpp"
 
@@ -161,6 +167,11 @@ struct sqlite3_sequence : public std::enable_shared_from_this<sqlite3_sequence>
 
     static void on_close_hdl(const std::shared_ptr<void>& _userdata);
     static void on_preclose_hdl(sqlite3_hdl* _hdl, const std::shared_ptr<void>& _userdata);
+
+    //! Flushes the file data to the disk. No-op outside Linux.
+    static void sync_file(const ghc::filesystem::path& _path);
+    //! Flushes the directory entries to the disk. No-op outside Linux.
+    static void sync_dir(const ghc::filesystem::path& _dir);
 
     static void copy_sqlite_file  (const ghc::filesystem::path& _from, const ghc::filesystem::path& _to, std::error_code& _ec);
     static void rename_sqlite_file(const ghc::filesystem::path& _from, const ghc::filesystem::path& _to, std::error_code& _ec);
@@ -2308,6 +2319,44 @@ inline void sqlite3_sequence::on_preclose_hdl(sqlite3_hdl* _hdl, const std::shar
     //_hdl->do_write("PRAGMA wal_checkpoint(TRUNCATE);");
 }
 
+inline void sqlite3_sequence::sync_file(const ghc::filesystem::path& _path)
+{
+#if MEGO_OS__LINUX__AVAILABLE
+    auto native = _path.native();
+    if (native.empty()) {
+        return;
+    }
+
+    auto fd = open(native.data(), O_RDONLY);
+    if (fd == -1) {
+        return;
+    }
+    fsync(fd);
+    close(fd);
+#else
+    (void)_path;
+#endif
+}
+
+inline void sqlite3_sequence::sync_dir(const ghc::filesystem::path& _dir)
+{
+#if MEGO_OS__LINUX__AVAILABLE
+    auto native = _dir.native();
+    if (native.empty()) {
+        native = ".";
+    }
+
+    auto fd = open(native.data(), O_RDONLY | O_DIRECTORY);
+    if (fd == -1) {
+        return;
+    }
+    fsync(fd);
+    close(fd);
+#else
+    (void)_dir;
+#endif
+}
+
 inline void sqlite3_sequence::copy_sqlite_file(
     const ghc::filesystem::path& _from, const ghc::filesystem::path& _to, std::error_code& _ec)
 {
@@ -2379,7 +2428,14 @@ inline void sqlite3_sequence::copy_sqlite_file(
     // fatal.
     std::error_code ign;
     ghc::filesystem::copy(shm_from, shm_to, ign);
-    // TO_DO: fsync dir if needed
+
+    // The copy is only durable once the data and the new directory entry are on
+    // disk. The -shm file is rebuildable, so it is not synced.
+    sync_file(_to);
+    if (wal_copied) {
+        sync_file(wal_to);
+    }
+    sync_dir(_to.parent_path());
 }
 
 inline void sqlite3_sequence::rename_sqlite_file(
@@ -2455,14 +2511,14 @@ inline void sqlite3_sequence::rename_sqlite_file(
         ghc::filesystem::rename(shm_from, shm_to, ign);
     }
 
-    auto from_dir = ghc::filesystem::absolute(_from).lexically_normal().parent_path();
-    auto to_dir   = ghc::filesystem::absolute(_to  ).lexically_normal().parent_path();
+    auto from_dir = _from.parent_path();
+    auto to_dir   = _to.parent_path();
+
+    // The rename is only durable once the directories holding the names are
+    // synced; a cross-directory move touches both of them.
+    sync_dir(to_dir);
     if (from_dir != to_dir) {
-        // TO_DO: fsync both dirs if needed
-        if (!from_dir.empty()) {
-        }
-        if (!to_dir.empty()) {
-        }
+        sync_dir(from_dir);
     }
 }
 
@@ -2519,8 +2575,10 @@ inline bool sqlite3_sequence::remove_sqlite_file(const ghc::filesystem::path& _p
     // The -shm file is a rebuildable index; its failure is not fatal.
     std::error_code ign;
     ghc::filesystem::remove(_path.native() + MMN_TEXT("-shm"), ign);
-    // TO_DO: fsync dir if needed
-    
+
+    // The removal is only durable once the directory entry is gone from disk.
+    sync_dir(_path.parent_path());
+
     return result;
 }
 

@@ -33,6 +33,9 @@ set(MMBK_SQLITE3_SHA256  "77823cb110929c2bcb0f5d48e4833b5c59a8a6e40cdea3936b99e1
 set(MMBK_LMDB_REPO       "LMDB/lmdb"                CACHE STRING "")
 set(MMBK_LMDB_TAG        "LMDB_0.9.36"              CACHE STRING "")
 
+set(MMBK_FMT_REPO        "fmtlib/fmt"               CACHE STRING "")
+set(MMBK_FMT_TAG         "10.2.1"                   CACHE STRING "")
+
 set(FETCHCONTENT_TIMEOUT 120)
 set(FETCHCONTENT_QUIET   FALSE)
 
@@ -233,6 +236,26 @@ if(MSVC)
 endif()
 
 # ---------------------------------------------------------------------------
+# fmt (header only; FMT_HEADER_ONLY is defined for the test target below.
+# sqlite3_sequence.hpp includes <fmt/format.h>)
+# ---------------------------------------------------------------------------
+FetchContent_Declare(
+    fmt
+    GIT_REPOSITORY https://${MMBK_GIT_HOST}/${MMBK_FMT_REPO}
+    GIT_TAG        ${MMBK_FMT_TAG}
+    GIT_PROGRESS   TRUE
+)
+FetchContent_GetProperties(fmt)
+if(NOT fmt_POPULATED)
+    if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/deps/fmt)
+        set(fmt_SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/deps/fmt)
+        set(fmt_POPULATED TRUE)
+    else()
+        FetchContent_Populate(fmt)
+    endif()
+endif()
+
+# ---------------------------------------------------------------------------
 # liblmdb (C sources; app/lmdb_*.hpp include <liblmdb/lmdb.h>)
 # ---------------------------------------------------------------------------
 if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/deps/lmdb)
@@ -273,6 +296,7 @@ set(SRC_FILES
     test_stream_package_preproc.cpp
     test_i18n_catalog.cpp
     test_p2_modules.cpp
+    test_sqlite3_sequence_files.cpp
 )
 
 add_executable(${PROJECT_NAME} ${SRC_FILES})
@@ -295,6 +319,7 @@ target_include_directories(${PROJECT_NAME} PRIVATE
     ${quickcpplib_SOURCE_DIR}/include
     ${outcome_SOURCE_DIR}/include
     ${ghcfilesystem_SOURCE_DIR}/include
+    ${fmt_SOURCE_DIR}/include
     ${libuv_SOURCE_DIR}/include
     ${uvw_SOURCE_DIR}/src
     ${CMAKE_CURRENT_SOURCE_DIR}/../../include
