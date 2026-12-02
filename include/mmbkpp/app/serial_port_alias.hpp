@@ -1,6 +1,6 @@
 
-#ifndef MMUPP_APP_SERIAL_PORT_ALIAS_HPP_INCLUDED
-#define MMUPP_APP_SERIAL_PORT_ALIAS_HPP_INCLUDED
+#ifndef MMBKPP_APP_SERIAL_PORT_ALIAS_HPP_INCLUDED
+#define MMBKPP_APP_SERIAL_PORT_ALIAS_HPP_INCLUDED
 
 #include <memepp/string.hpp>
 #include <memepp/hash/std/hash.hpp>
@@ -10,7 +10,7 @@
 #include <vector>
 #include <memory>
 
-namespace mmupp { namespace app {
+namespace mmbkpp::app {
     
     //! @struct serport_alias
     //! @brief 表示串口别名的结构体
@@ -53,6 +53,6 @@ namespace mmupp { namespace app {
         return it != list.end() ? *it : nullptr;
     }
     
-}}
+}
 
-#endif // !MMUPP_APP_SERIAL_PORT_ALIAS_HPP_INCLUDED
+#endif // !MMBKPP_APP_SERIAL_PORT_ALIAS_HPP_INCLUDED

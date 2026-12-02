@@ -1,6 +1,6 @@
 
-#ifndef MMUPP_APP_LMDB_BASED_ID_MAPPER_HPP_INCLUDED
-#define MMUPP_APP_LMDB_BASED_ID_MAPPER_HPP_INCLUDED
+#ifndef MMBKPP_APP_LMDB_BASED_ID_MAPPER_HPP_INCLUDED
+#define MMBKPP_APP_LMDB_BASED_ID_MAPPER_HPP_INCLUDED
 
 #include <memepp/string.hpp>
 #include <memepp/buffer_view.hpp>
@@ -843,4 +843,4 @@ inline mgpp::err lmdb_based_id_mapper<_NumTy>::__open_envs() const
 
 }} // namespace mmbkpp::app
 
-#endif // !MMUPP_APP_LMDB_BASED_ID_MAPPER_HPP_INCLUDED
+#endif // !MMBKPP_APP_LMDB_BASED_ID_MAPPER_HPP_INCLUDED

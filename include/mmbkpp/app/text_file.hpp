@@ -1,6 +1,6 @@
 ﻿
-#ifndef MMUPP_APP_TXTFILE_HPP_INCLUDED
-#define MMUPP_APP_TXTFILE_HPP_INCLUDED
+#ifndef MMBKPP_APP_TEXT_FILE_HPP_INCLUDED
+#define MMBKPP_APP_TEXT_FILE_HPP_INCLUDED
 
 #include <mego/predef/os/linux.h>
 
@@ -232,4 +232,4 @@ namespace mmbkpp::app {
     }
 };
 
-#endif // !MMUPP_APP_TXTFILE_HPP_INCLUDED
+#endif // !MMBKPP_APP_TEXT_FILE_HPP_INCLUDED
