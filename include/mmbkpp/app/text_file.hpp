@@ -155,15 +155,22 @@ namespace mmbkpp::app {
     template<typename _Object>
     inline mgpp::err txtfile<_Object>::save(const object_t& _obj)
     {
-        auto file_path = path_.native();
-        std::ofstream ofs{ file_path, std::ios::trunc | std::ios::binary };
-        if (!ofs.is_open()) {
-            return mgpp::err{ MGEC__ERR };
-        }
-
+        // Serialize before touching the file: when this fails, the target has to
+        // stay exactly as it was.
         auto res = serializer<_Object>::serialize(_obj);
         if (!res) {
             return res.error();
+        }
+
+        // Write next to the target and rename over it, so a half-written file is
+        // never visible under the target name.
+        __fs::path tmp_file = path_;
+        tmp_file += __fs::path(".tmp");
+        auto tmp_path = tmp_file.native();
+
+        std::ofstream ofs{ tmp_path, std::ios::trunc | std::ios::binary };
+        if (!ofs.is_open()) {
+            return mgpp::err{ MGEC__ERR };
         }
 
         if (utf8_bom_) {
@@ -173,19 +180,54 @@ namespace mmbkpp::app {
 
         ofs.write(res.value().data(), res.value().size());
         if (!ofs.good()) {
+            ofs.close();
+            std::error_code ignored;
+            __fs::remove(tmp_file, ignored);
             return mgpp::err{ MGEC__ERR };
         }
 
         ofs.close();
 
 #if MEGO_OS__LINUX__AVAILABLE
-        auto fd = open(file_path.data(), O_RDONLY);
-        if (fd == -1)
+        // The bytes have to be durable before the rename publishes them.
+        auto fd = open(tmp_path.data(), O_RDONLY);
+        if (fd == -1) {
+            std::error_code ignored;
+            __fs::remove(tmp_file, ignored);
             return mgpp::err{ MGEC__ERR };
+        }
         MEGOPP_UTIL__ON_SCOPE_CLEANUP([&fd] { close(fd); });
 
         fsync(fd);
 #endif
+
+        // rename() replaces an existing target; ghc/std::filesystem map it to
+        // MoveFileExW(MOVEFILE_REPLACE_EXISTING) on Windows.
+        std::error_code ec;
+        __fs::rename(tmp_file, path_, ec);
+        if (ec) {
+            std::error_code ignored;
+            __fs::remove(tmp_file, ignored);
+            return mgpp::err{ MGEC__ERR };
+        }
+
+#if MEGO_OS__LINUX__AVAILABLE
+        // The rename lives in the parent directory, not in the file: fsync the
+        // directory so the new name is durable as well. Best effort - the data
+        // itself is already on disk, and failing here would only turn a saved
+        // file into a reported error.
+        auto dir_path = path_.parent_path().native();
+        if (dir_path.empty()) {
+            dir_path = ".";
+        }
+
+        auto dfd = open(dir_path.data(), O_RDONLY | O_DIRECTORY);
+        if (dfd != -1) {
+            fsync(dfd);
+            close(dfd);
+        }
+#endif
+
         return mgpp::err{ };
     }
 };
