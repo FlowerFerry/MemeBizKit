@@ -38,6 +38,20 @@ namespace outcome = OUTCOME_V2_NAMESPACE;
 namespace mmbkpp {
 namespace strg { 
 
+// The directory managed by this type (dir_path()) is dedicated to
+// sqlite3_sequence only. Valid entries follow the layout produced by
+// make_filename() / make_filepath(): every subdirectory is a zero-padded
+// 16-digit index id and every database file is
+// "<prefix>.<zero-padded 16-digit node id>.<suffix>".
+//
+// The scanning, cleanup, copy and move paths do not reverse-validate that
+// layout: they accept any file with the configured suffix whose name splits
+// on '.' into exactly three parts, take atoll() of the middle part as the
+// node id, and take atoll() of the directory name as the index id. Do not put
+// unrelated files or directories here: a file such as "report.2024.db" would
+// be treated as node 2024 and may be removed, moved or copied, and
+// try_clean_dir_to_limit() counts every regular file in this directory
+// toward max_kb.
 struct sqlite3_sequence : public std::enable_shared_from_this<sqlite3_sequence>
 {
     using count_t = mmint_t;
@@ -87,6 +101,13 @@ struct sqlite3_sequence : public std::enable_shared_from_this<sqlite3_sequence>
         none,
         remove_old,
         move_old,
+    };
+
+    //! How rename_sqlite_file() treats a destination file set that already exists.
+    enum class overwrite_policy_t
+    {
+        reject_existing,      //!< fail with std::errc::file_exists, touch nothing
+        backup_and_replace,   //!< move the existing set to "<name>.bak", restore on failure
     };
 
     sqlite3_sequence();
@@ -174,7 +195,11 @@ struct sqlite3_sequence : public std::enable_shared_from_this<sqlite3_sequence>
     static void sync_dir(const ghc::filesystem::path& _dir);
 
     static void copy_sqlite_file  (const ghc::filesystem::path& _from, const ghc::filesystem::path& _to, std::error_code& _ec);
+    //! Moves the database file set (main, -wal, -shm); rejects an existing destination set.
     static void rename_sqlite_file(const ghc::filesystem::path& _from, const ghc::filesystem::path& _to, std::error_code& _ec);
+    static void rename_sqlite_file(
+        const ghc::filesystem::path& _from, const ghc::filesystem::path& _to,
+        overwrite_policy_t _policy, std::error_code& _ec);
     static bool remove_sqlite_file(const ghc::filesystem::path& _path, std::error_code& _ec);
 private:
 
@@ -2441,6 +2466,13 @@ inline void sqlite3_sequence::copy_sqlite_file(
 inline void sqlite3_sequence::rename_sqlite_file(
     const ghc::filesystem::path& _from, const ghc::filesystem::path& _to, std::error_code& _ec)
 {
+    rename_sqlite_file(_from, _to, overwrite_policy_t::reject_existing, _ec);
+}
+
+inline void sqlite3_sequence::rename_sqlite_file(
+    const ghc::filesystem::path& _from, const ghc::filesystem::path& _to,
+    overwrite_policy_t _policy, std::error_code& _ec)
+{
     _ec.clear();
 
     auto wal_from = _from;
@@ -2480,9 +2512,86 @@ inline void sqlite3_sequence::rename_sqlite_file(
         }
     } while(0);
 
+    // Protect an existing destination file set: refuse it, or move it to
+    // "<name>.bak" so it can be restored if the migration fails.
+    struct backup_entry_t
+    {
+        ghc::filesystem::path path;
+        ghc::filesystem::path backup;
+    };
+    std::vector<backup_entry_t> backups;
+    const ghc::filesystem::path* dst_paths[3] = { &_to, &wal_to, &shm_to };
+    for (auto* dst : dst_paths)
+    {
+        std::error_code exists_ec;
+        if (!ghc::filesystem::exists(*dst, exists_ec))
+        {
+            if (exists_ec)
+            {
+                _ec = exists_ec;
+                return;
+            }
+            continue;
+        }
+        if (_policy != overwrite_policy_t::backup_and_replace)
+        {
+            _ec = std::make_error_code(std::errc::file_exists);
+            return;
+        }
+        auto backup = *dst;
+        backup += MMN_TEXT(".bak");
+        backups.push_back({ *dst, backup });
+    }
+
+    if (_policy == overwrite_policy_t::backup_and_replace)
+    {
+        // A leftover backup means an earlier replace did not finish; refuse
+        // instead of deleting or overwriting what may be the only copy.
+        for (auto* dst : dst_paths)
+        {
+            auto backup = *dst;
+            backup += MMN_TEXT(".bak");
+            std::error_code backup_exists_ec;
+            if (ghc::filesystem::exists(backup, backup_exists_ec))
+            {
+                _ec = backup_exists_ec ? backup_exists_ec
+                                       : std::make_error_code(std::errc::file_exists);
+                return;
+            }
+        }
+    }
+
+    size_t backed_up = 0;
+    auto restore_backups = [&]()
+    {
+        for (size_t i = backed_up; i > 0; --i)
+        {
+            auto& b = backups[i - 1];
+            std::error_code restore_exists_ec;
+            if (ghc::filesystem::exists(b.path, restore_exists_ec))
+                continue; // never overwrite a file left behind by a failed rollback
+            std::error_code restore_ec;
+            ghc::filesystem::rename(b.backup, b.path, restore_ec);
+        }
+    };
+    for (; backed_up < backups.size(); ++backed_up)
+    {
+        std::error_code backup_ec;
+        ghc::filesystem::rename(backups[backed_up].path, backups[backed_up].backup, backup_ec);
+        if (backup_ec)
+        {
+            _ec = backup_ec;
+            restore_backups();
+            return;
+        }
+    }
+
     ghc::filesystem::rename(_from, _to, _ec);
     if (_ec)
+    {
+        restore_backups();
         return;
+    }
 
     // The -wal file must move together with the main file. If it cannot be
     // moved, roll the main rename back so the operation fails as a whole.
@@ -2493,6 +2602,7 @@ inline void sqlite3_sequence::rename_sqlite_file(
         if (wal_ec) {
             std::error_code rollback_ec;
             ghc::filesystem::rename(_to, _from, rollback_ec);
+            restore_backups();
             _ec = rollback_ec ? rollback_ec : wal_ec;
             return;
         }
@@ -2500,6 +2610,7 @@ inline void sqlite3_sequence::rename_sqlite_file(
     else if (exists_ec) {
         std::error_code rollback_ec;
         ghc::filesystem::rename(_to, _from, rollback_ec);
+        restore_backups();
         _ec = rollback_ec ? rollback_ec : exists_ec;
         return;
     }
@@ -2509,6 +2620,13 @@ inline void sqlite3_sequence::rename_sqlite_file(
     if (ghc::filesystem::exists(shm_from, ign) && !ign) {
         ign.clear();
         ghc::filesystem::rename(shm_from, shm_to, ign);
+    }
+
+    // The move completed as a whole; the saved destination set can go.
+    for (auto& b : backups)
+    {
+        std::error_code remove_ec;
+        ghc::filesystem::remove(b.backup, remove_ec);
     }
 
     auto from_dir = _from.parent_path();

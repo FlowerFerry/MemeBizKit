@@ -196,3 +196,145 @@ TEST_CASE("sqlite3_sequence - remove deletes the whole file set", "[sqlite3_sequ
     REQUIRE(!fs::exists(with_suffix(db, "-wal.removing")));
     REQUIRE(!fs::exists(with_suffix(db, "-shm")));
 }
+
+TEST_CASE("sqlite3_sequence - rename refuses to overwrite an existing target database", "[sqlite3_sequence]")
+{
+    SeqTempDir tmp;
+    const fs::path from = tmp.path / "a" / "db.sqlite";
+    const fs::path to   = tmp.path / "b" / "db.sqlite";
+    fs::create_directories(from.parent_path());
+    fs::create_directories(to.parent_path());
+
+    write_text(from, "SRC-MAIN");
+    write_text(to, "DST-ORIGINAL");
+
+    std::error_code ec;
+    mmbkpp::strg::sqlite3_sequence::rename_sqlite_file(from, to, ec);
+    REQUIRE(ec);
+
+    // both sides keep their original content
+    REQUIRE(read_text(from) == "SRC-MAIN");
+    REQUIRE(read_text(to) == "DST-ORIGINAL");
+}
+
+TEST_CASE("sqlite3_sequence - rename refuses to overwrite an existing target wal", "[sqlite3_sequence]")
+{
+    SeqTempDir tmp;
+    const fs::path from = tmp.path / "a" / "db.sqlite";
+    const fs::path to   = tmp.path / "b" / "db.sqlite";
+    fs::create_directories(from.parent_path());
+    fs::create_directories(to.parent_path());
+
+    write_text(from, "SRC-MAIN");
+    write_text(with_suffix(from, "-wal"), "SRC-WAL");
+    write_text(with_suffix(to, "-wal"), "DST-ORIGINAL-WAL");
+
+    std::error_code ec;
+    mmbkpp::strg::sqlite3_sequence::rename_sqlite_file(from, to, ec);
+    REQUIRE(ec);
+
+    // the conflict is detected before anything moves
+    REQUIRE(read_text(from) == "SRC-MAIN");
+    REQUIRE(read_text(with_suffix(from, "-wal")) == "SRC-WAL");
+    REQUIRE(!fs::exists(to));
+    REQUIRE(read_text(with_suffix(to, "-wal")) == "DST-ORIGINAL-WAL");
+}
+
+TEST_CASE("sqlite3_sequence - blocked wal move keeps the existing target database", "[sqlite3_sequence]")
+{
+    SeqTempDir tmp;
+    const fs::path from = tmp.path / "a" / "db.sqlite";
+    const fs::path to   = tmp.path / "b" / "db.sqlite";
+    fs::create_directories(from.parent_path());
+    fs::create_directories(to.parent_path());
+
+    write_text(from, "SRC-MAIN");
+    write_text(with_suffix(from, "-wal"), "SRC-WAL");
+    write_text(to, "DST-ORIGINAL");
+    // a non-empty directory cannot be replaced by the wal rename
+    fs::create_directories(with_suffix(to, "-wal"));
+    write_text(with_suffix(to, "-wal") / "keep.txt", "blocker");
+
+    std::error_code ec;
+    mmbkpp::strg::sqlite3_sequence::rename_sqlite_file(from, to, ec);
+    REQUIRE(ec);
+
+    // the source set rolls back and the pre-existing target is untouched
+    REQUIRE(read_text(from) == "SRC-MAIN");
+    REQUIRE(read_text(with_suffix(from, "-wal")) == "SRC-WAL");
+    REQUIRE(read_text(to) == "DST-ORIGINAL");
+    REQUIRE(read_text(with_suffix(to, "-wal") / "keep.txt") == "blocker");
+}
+
+TEST_CASE("sqlite3_sequence - backup_and_replace swaps the target set and drops the backups", "[sqlite3_sequence]")
+{
+    SeqTempDir tmp;
+    const fs::path from = tmp.path / "a" / "db.sqlite";
+    const fs::path to   = tmp.path / "b" / "db.sqlite";
+    fs::create_directories(from.parent_path());
+    fs::create_directories(to.parent_path());
+
+    write_db_set(from, "-src");
+    write_db_set(to, "-dst");
+
+    std::error_code ec;
+    mmbkpp::strg::sqlite3_sequence::rename_sqlite_file(
+        from, to,
+        mmbkpp::strg::sqlite3_sequence::overwrite_policy_t::backup_and_replace, ec);
+    REQUIRE(!ec);
+
+    REQUIRE(!fs::exists(from));
+    REQUIRE(read_text(to) == "main-src");
+    REQUIRE(read_text(with_suffix(to, "-wal")) == "wal-src");
+    REQUIRE(read_text(with_suffix(to, "-shm")) == "shm-src");
+
+    REQUIRE(!fs::exists(with_suffix(to, ".bak")));
+    REQUIRE(!fs::exists(with_suffix(to, "-wal.bak")));
+    REQUIRE(!fs::exists(with_suffix(to, "-shm.bak")));
+}
+
+TEST_CASE("sqlite3_sequence - backup_and_replace refuses a stale backup file", "[sqlite3_sequence]")
+{
+    SeqTempDir tmp;
+    const fs::path from = tmp.path / "a" / "db.sqlite";
+    const fs::path to   = tmp.path / "b" / "db.sqlite";
+    fs::create_directories(from.parent_path());
+    fs::create_directories(to.parent_path());
+
+    write_text(from, "SRC-MAIN");
+    write_text(to, "DST-ORIGINAL");
+    write_text(with_suffix(to, ".bak"), "STALE-BACKUP");
+
+    std::error_code ec;
+    mmbkpp::strg::sqlite3_sequence::rename_sqlite_file(
+        from, to,
+        mmbkpp::strg::sqlite3_sequence::overwrite_policy_t::backup_and_replace, ec);
+    REQUIRE(ec);
+
+    REQUIRE(read_text(from) == "SRC-MAIN");
+    REQUIRE(read_text(to) == "DST-ORIGINAL");
+    REQUIRE(read_text(with_suffix(to, ".bak")) == "STALE-BACKUP");
+}
+
+TEST_CASE("sqlite3_sequence - backup_and_replace refuses a leftover backup when the target is missing", "[sqlite3_sequence]")
+{
+    SeqTempDir tmp;
+    const fs::path from = tmp.path / "a" / "db.sqlite";
+    const fs::path to   = tmp.path / "b" / "db.sqlite";
+    fs::create_directories(from.parent_path());
+    fs::create_directories(to.parent_path());
+
+    // state left behind by a process killed after moving the target to .bak
+    write_text(from, "SRC-MAIN");
+    write_text(with_suffix(to, ".bak"), "STALE-BACKUP");
+
+    std::error_code ec;
+    mmbkpp::strg::sqlite3_sequence::rename_sqlite_file(
+        from, to,
+        mmbkpp::strg::sqlite3_sequence::overwrite_policy_t::backup_and_replace, ec);
+    REQUIRE(ec);
+
+    REQUIRE(read_text(from) == "SRC-MAIN");
+    REQUIRE(!fs::exists(to));
+    REQUIRE(read_text(with_suffix(to, ".bak")) == "STALE-BACKUP");
+}
