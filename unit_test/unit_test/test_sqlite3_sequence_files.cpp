@@ -13,6 +13,27 @@
 
 namespace fs = ghc::filesystem;
 
+namespace {
+
+template <typename _T>
+std::string seq_result_desc(const outcome::checked<_T, mgpp::err>& _result)
+{
+    if (!_result.has_error())
+        return "ok";
+    return fmt::format("code={} message='{}'",
+        static_cast<long long>(_result.error().code()),
+        _result.error().message());
+}
+
+} // namespace
+
+#define REQUIRE_SEQ_OK(_result_expr) \
+    do { \
+        const auto& _result_ = (_result_expr); \
+        INFO("sequence result: " << seq_result_desc(_result_)); \
+        REQUIRE(!_result_.has_error()); \
+    } while (0)
+
 // ---------------------------------------------------------------------------
 // These tests cover the file-level helpers of sqlite3_sequence: the -wal and
 // -shm companions have to travel with the main database file, and a failed
@@ -377,7 +398,7 @@ struct SeqMoveFixture
     void create_node(int _id)
     {
         auto r = seq->get_rw_hdl(0, _id);
-        REQUIRE(!r.has_error());
+        REQUIRE_SEQ_OK(r);
         REQUIRE(r.value() != nullptr);
     }
 };
@@ -418,6 +439,8 @@ void verify_node_migration_failure(int _fail_id)
     fs::remove_all(blocker);
 
     auto r3 = f.seq->set_dir_path_and_move(mm_from(f.dst.string()));
+    INFO("set_dir_path_and_move result: code=" << static_cast<long long>(r3.code())
+        << " message='" << r3.message().c_str() << "'");
     REQUIRE(r3.ok());
     REQUIRE(f.seq->dir_path() == mm_from(f.dst.string()));
 
@@ -426,7 +449,7 @@ void verify_node_migration_failure(int _fail_id)
         REQUIRE(fs::exists(index_dir(f.dst) / node_filename(id)));
         REQUIRE(!fs::exists(index_dir(f.src) / node_filename(id)));
         auto ro = f.seq->get_ro_hdl(0, id);
-        REQUIRE(!ro.has_error());
+        REQUIRE_SEQ_OK(ro);
         REQUIRE(ro.value() != nullptr);
     }
 }
@@ -474,6 +497,8 @@ TEST_CASE("sqlite3_sequence - failed index dir creation keeps the source dir act
     fs::remove(dst / "0000000000000000");
 
     auto r3 = seq->set_dir_path_and_move(mm_from(dst.string()));
+    INFO("set_dir_path_and_move result: code=" << static_cast<long long>(r3.code())
+        << " message='" << r3.message().c_str() << "'");
     REQUIRE(r3.ok());
     REQUIRE(seq->dir_path() == mm_from(dst.string()));
 
@@ -535,7 +560,7 @@ TEST_CASE("sqlite3_sequence - reopening a node during deferred migration reports
     h_rw.reset();
 
     auto reopen = f.seq->get_ro_hdl(0, 1);
-    REQUIRE(!reopen.has_error());
+    REQUIRE_SEQ_OK(reopen);
     REQUIRE(reopen.value() != nullptr);
 
     int rows = 0, code = 0;
@@ -574,7 +599,7 @@ TEST_CASE("sqlite3_sequence - deferred migration completes after the last handle
     REQUIRE(!fs::exists(index_dir(f.src) / node_filename(1)));
 
     auto reopen = f.seq->get_ro_hdl(0, 1);
-    REQUIRE(!reopen.has_error());
+    REQUIRE_SEQ_OK(reopen);
     REQUIRE(reopen.value() != nullptr);
 
     int rows = 0, code = 0;
@@ -695,7 +720,7 @@ void create_node_1(SeqHdlCreateFixture& _f)
 {
     {
         auto r = _f.seq->get_rw_hdl(0, 1, true);
-        REQUIRE(!r.has_error());
+        REQUIRE_SEQ_OK(r);
         REQUIRE(r.value() != nullptr);
     }
     REQUIRE(fs::exists(_f.db));
@@ -714,7 +739,7 @@ TEST_CASE("sqlite3_sequence - get_rw_hdl(false) on first access does not create 
 
     // Creation still works when it is explicitly allowed.
     auto created = f.seq->get_rw_hdl(0, 1, true);
-    REQUIRE(!created.has_error());
+    REQUIRE_SEQ_OK(created);
     REQUIRE(fs::exists(f.db));
 }
 
@@ -735,7 +760,7 @@ TEST_CASE("sqlite3_sequence - get_rw_hdl(false) does not recreate the database a
     // A rejected non-creating open must not poison the node cache: creating
     // the database afterwards still has to work.
     auto created = f.seq->get_rw_hdl(0, 1, true);
-    REQUIRE(!created.has_error());
+    REQUIRE_SEQ_OK(created);
     REQUIRE(fs::exists(f.db));
 }
 
@@ -755,7 +780,7 @@ TEST_CASE("sqlite3_sequence - get_rw_hdl(false) does not recreate the database a
     REQUIRE(!fs::exists(f.db));
 
     auto created = f.seq->get_rw_hdl(0, 1, true);
-    REQUIRE(!created.has_error());
+    REQUIRE_SEQ_OK(created);
     REQUIRE(fs::exists(f.db));
 }
 
@@ -780,7 +805,7 @@ TEST_CASE("sqlite3_sequence - get_rw_hdl(false) does not recreate a database del
     REQUIRE(!fs::exists(f.db));
 
     auto created = f.seq->get_rw_hdl(0, 1, true);
-    REQUIRE(!created.has_error());
+    REQUIRE_SEQ_OK(created);
     REQUIRE(fs::exists(f.db));
 }
 
@@ -833,23 +858,23 @@ struct R07Fixture
         if (_handles == r07_handles::ro) {
             {
                 auto r = seq->get_rw_hdl(0, 1, true);
-                REQUIRE(!r.has_error());
+                REQUIRE_SEQ_OK(r);
             }
             auto r = seq->get_ro_hdl(0, 1);
-            REQUIRE(!r.has_error());
+            REQUIRE_SEQ_OK(r);
             ro = r.value();
         }
         else if (_handles == r07_handles::rw) {
             auto r = seq->get_rw_hdl(0, 1, true);
-            REQUIRE(!r.has_error());
+            REQUIRE_SEQ_OK(r);
             rw = r.value();
         }
         else {
             auto r1 = seq->get_rw_hdl(0, 1, true);
-            REQUIRE(!r1.has_error());
+            REQUIRE_SEQ_OK(r1);
             rw = r1.value();
             auto r2 = seq->get_ro_hdl(0, 1);
-            REQUIRE(!r2.has_error());
+            REQUIRE_SEQ_OK(r2);
             ro = r2.value();
         }
         REQUIRE(fs::exists(db));
@@ -1012,7 +1037,7 @@ TEST_CASE("sqlite3_sequence - R07 deferred delete survives a concurrent non-crea
         mmbkpp::strg::sqlite3_hdl_sptr hdl;
         {
             auto r = seq->get_rw_hdl(0, 1, true);
-            REQUIRE(!r.has_error());
+            REQUIRE_SEQ_OK(r);
             hdl = r.value();
         }
 
@@ -1112,7 +1137,7 @@ TEST_CASE("sqlite3_sequence - R08 switching to an empty directory reinitializes 
 
     {
         auto rw = f.seq->get_rw_hdl(0, 1, true);
-        REQUIRE(!rw.has_error());
+        REQUIRE_SEQ_OK(rw);
         REQUIRE(rw.value() != nullptr);
         REQUIRE(rw.value()->do_write("INSERT INTO data(v) VALUES('fromA');").code() == 0);
     }
@@ -1131,7 +1156,7 @@ TEST_CASE("sqlite3_sequence - R08 switching to an empty directory reinitializes 
     // first-time index: create the index directory and its database.
     {
         auto rw = f.seq->get_rw_hdl(0, 1, true);
-        REQUIRE(!rw.has_error());
+        REQUIRE_SEQ_OK(rw);
         REQUIRE(rw.value() != nullptr);
         REQUIRE(fs::exists(f.dst_index_dir));
         REQUIRE(fs::exists(f.dst_db));
@@ -1154,7 +1179,7 @@ TEST_CASE("sqlite3_sequence - R08 switching to an empty directory reinitializes 
     REQUIRE(f.seq->dir_path() == mm_from(f.src.string()));
 
     auto ro = f.seq->get_ro_hdl(0, 1);
-    REQUIRE(!ro.has_error());
+    REQUIRE_SEQ_OK(ro);
     REQUIRE(ro.value() != nullptr);
     REQUIRE(r08_select_v(ro.value()) == "fromA");
 }
@@ -1166,7 +1191,7 @@ TEST_CASE("sqlite3_sequence - R08 switching with an open node handle keeps both 
     mmbkpp::strg::sqlite3_hdl_sptr old_rw;
     {
         auto rw = f.seq->get_rw_hdl(0, 1, true);
-        REQUIRE(!rw.has_error());
+        REQUIRE_SEQ_OK(rw);
         old_rw = rw.value();
         REQUIRE(old_rw != nullptr);
         REQUIRE(old_rw->do_write("INSERT INTO data(v) VALUES('fromA');").code() == 0);
@@ -1181,7 +1206,7 @@ TEST_CASE("sqlite3_sequence - R08 switching with an open node handle keeps both 
     // index directory and database even while the old handle is still open.
     {
         auto rw = f.seq->get_rw_hdl(0, 1, true);
-        REQUIRE(!rw.has_error());
+        REQUIRE_SEQ_OK(rw);
         REQUIRE(rw.value() != nullptr);
         REQUIRE(fs::exists(f.dst_index_dir));
         REQUIRE(fs::exists(f.dst_db));
@@ -1205,14 +1230,14 @@ TEST_CASE("sqlite3_sequence - R08 switching with an open node handle keeps both 
     }
 
     auto b_ro = f.seq->get_ro_hdl(0, 1);
-    REQUIRE(!b_ro.has_error());
+    REQUIRE_SEQ_OK(b_ro);
     REQUIRE(b_ro.value() != nullptr);
     REQUIRE(r08_select_v(b_ro.value()) == "fromB");
 
     auto back = f.seq->set_dir_path(mm_from(f.src.string()));
     REQUIRE(back.ok());
     auto ro = f.seq->get_ro_hdl(0, 1);
-    REQUIRE(!ro.has_error());
+    REQUIRE_SEQ_OK(ro);
     REQUIRE(ro.value() != nullptr);
     REQUIRE(r08_select_v(ro.value()) == "fromA");
 }

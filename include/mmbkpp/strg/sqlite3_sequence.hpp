@@ -410,6 +410,14 @@ private:
     // tuple alive until after that mutex is unlocked.
     __hdl_tuple defer_remove_file(const __node_info_sptr& _node_info);
 
+    // Create or check the directories of _path. Avoids
+    // mgfs__check_and_create_dirs_if_needed(), which on Windows calls
+    // _wmkdir("C:") while walking the prefixes of an absolute path on the
+    // system drive; that call fails with EACCES on some Windows versions
+    // instead of EEXIST.
+    static mgec_t check_and_create_dirs(
+        const char* _path, size_t _len, bool _create_if_needed);
+
     mutable std::mutex mtx_;
     mmint_t max_kb_;
     mmint_t max_idle_seconds_;
@@ -549,6 +557,31 @@ inline sqlite3_sequence::__hdl_tuple
     return _node_info->release_hdl__st();
 }
 
+inline mgec_t sqlite3_sequence::check_and_create_dirs(
+    const char* _path, size_t _len, bool _create_if_needed)
+{
+    if (_path == nullptr || _len == 0)
+        return MGEC__INVAL;
+
+    std::error_code ec;
+    auto path = ghc::filesystem::u8path(_path, _path + _len);
+    if (_create_if_needed) {
+        ghc::filesystem::create_directories(path, ec);
+        if (ec)
+            return mgpp::into_err(ec).code();
+        return MGEC__OK;
+    }
+
+    auto st = ghc::filesystem::status(path, ec);
+    if (ec)
+        return mgpp::into_err(ec).code();
+    if (!ghc::filesystem::exists(st))
+        return MGEC__NOENT;
+    if (!ghc::filesystem::is_directory(st))
+        return MGEC__NOTDIR;
+    return MGEC__OK;
+}
+
 sqlite3_sequence::sqlite3_sequence()
     : max_kb_(3 * 1024 * 1024)
     , max_idle_seconds_(600)
@@ -642,8 +675,7 @@ inline mgpp::err sqlite3_sequence::set_dir_path_and_move(const memepp::string& _
     if (ecode && ecode != std::make_error_condition(std::errc::no_such_file_or_directory))
         return mgpp::into_err(ecode);
 
-    auto ec = mgfs__check_and_create_dirs_if_needed(
-        _path.data(), _path.size(), 1, 0);
+    auto ec = check_and_create_dirs(_path.data(), _path.size(), true);
     if (ec) {
         return mgpp::err{ ec, "create dirs failed" };
     }
@@ -688,8 +720,7 @@ inline mgpp::err sqlite3_sequence::set_dir_path_and_move(const memepp::string& _
             continue;
 
         auto dst_index_path = fmt::format("{}/{}", _path, index_name);
-        ec = mgfs__check_and_create_dirs_if_needed(
-            dst_index_path.data(), dst_index_path.size(), 1, 0);
+        ec = check_and_create_dirs(dst_index_path.data(), dst_index_path.size(), true);
         if (ec) {
             return mgpp::err{ ec, "create dirs failed" };
         }
@@ -948,8 +979,7 @@ inline mgpp::err sqlite3_sequence::copy_all_to_path(const memepp::string& _path)
     if (ecode && ecode != std::make_error_condition(std::errc::no_such_file_or_directory))
         return mgpp::into_err(ecode);
 
-    auto ec = mgfs__check_and_create_dirs_if_needed(
-        _path.data(), _path.size(), 1, 0);
+    auto ec = check_and_create_dirs(_path.data(), _path.size(), true);
     if (ec) {
         return mgpp::err{ ec, "create dirs failed" };
     }
@@ -986,8 +1016,7 @@ inline mgpp::err sqlite3_sequence::copy_all_to_path(const memepp::string& _path)
             return mgpp::into_err(ecode);
 
         auto dst_index_path = fmt::format("{}/{}", _path, index_name);
-        ec = mgfs__check_and_create_dirs_if_needed(
-            dst_index_path.data(), dst_index_path.size(), 1, 0);
+        ec = check_and_create_dirs(dst_index_path.data(), dst_index_path.size(), true);
         if (ec) {
             return mgpp::err{ ec, "create dirs failed" };
         }
@@ -1292,7 +1321,7 @@ inline outcome::checked<sqlite3_hdl_sptr, mgpp::err>
     auto iit = index_infos_.find(_index);
     if (iit == index_infos_.end()) {
         
-        auto ec = mgfs__check_and_create_dirs_if_needed(dir_path_.c_str(), dir_path_.size(), 1, 0);
+        auto ec = check_and_create_dirs(dir_path_.c_str(), dir_path_.size(), true);
         if (ec != 0) {
             return outcome::failure(mgpp::err{ 
                 ec, _create_if_not_exist ? "failed to create directory": "directory not exists" });
@@ -1300,8 +1329,8 @@ inline outcome::checked<sqlite3_hdl_sptr, mgpp::err>
         
         auto index_path = fmt::format("{}/{:0>16}", dir_path_, _index);
         
-        ec = mgfs__check_and_create_dirs_if_needed(
-            index_path.c_str(), index_path.size(), _create_if_not_exist, 1);
+        ec = check_and_create_dirs(
+            index_path.c_str(), index_path.size(), _create_if_not_exist);
         if (ec != 0) {
             return outcome::failure(mgpp::err{ 
                 ec, _create_if_not_exist ? "failed to create directory": "directory not exists" });
