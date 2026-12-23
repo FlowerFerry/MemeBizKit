@@ -338,3 +338,146 @@ TEST_CASE("sqlite3_sequence - backup_and_replace refuses a leftover backup when 
     REQUIRE(!fs::exists(to));
     REQUIRE(read_text(with_suffix(to, ".bak")) == "STALE-BACKUP");
 }
+
+namespace {
+
+using seq_t = mmbkpp::strg::sqlite3_sequence;
+
+struct SeqMoveFixture
+{
+    SeqTempDir tmp;
+    std::shared_ptr<seq_t> seq;
+    fs::path src;
+    fs::path dst;
+
+    SeqMoveFixture()
+        : src(tmp.path / "src")
+        , dst(tmp.path / "dst")
+    {
+        fs::create_directories(src);
+        fs::create_directories(dst);
+        seq = std::make_shared<seq_t>();
+        REQUIRE(seq->set_dir_path(mm_from(src.string())).ok());
+        seq->set_open_after_create_table_cb(
+            [](const mmbkpp::strg::sqlite3_hdl_sptr& _hdl,
+               const memepp::string& _table_name,
+               seq_t::index_id_t,
+               seq_t::node_id_t)
+            {
+                auto cmd = fmt::format(
+                    "CREATE TABLE IF NOT EXISTS {} (id INTEGER PRIMARY KEY)",
+                    _table_name);
+                auto e = _hdl->do_write(cmd.data());
+                REQUIRE(e.code() == 0);
+            });
+    }
+
+    void create_node(int _id)
+    {
+        auto r = seq->get_rw_hdl(0, _id);
+        REQUIRE(!r.has_error());
+        REQUIRE(r.value() != nullptr);
+    }
+};
+
+fs::path index_dir(const fs::path& _root)
+{
+    return _root / "0000000000000000";
+}
+
+fs::path node_filename(int _id)
+{
+    return fmt::format("node.{:0>16}.db", _id);
+}
+
+// Inject a failure while migrating the given node (1 = first, 2 = middle,
+// 3 = last) and check the working directory, retry and read-back behavior.
+void verify_node_migration_failure(int _fail_id)
+{
+    SeqMoveFixture f;
+    for (int id = 1; id <= 3; ++id)
+        f.create_node(id);
+
+    // a non-empty directory at the destination file makes the rename fail
+    const fs::path blocker = index_dir(f.dst) / node_filename(_fail_id);
+    fs::create_directories(blocker);
+    write_text(blocker / "keep.txt", "blocker");
+
+    auto r1 = f.seq->set_dir_path_and_move(mm_from(f.dst.string()));
+    REQUIRE(!r1.ok());
+    // the working directory must stay on the source until migration completes
+    REQUIRE(f.seq->dir_path() == mm_from(f.src.string()));
+
+    // retrying while the destination is still blocked must fail again
+    auto r2 = f.seq->set_dir_path_and_move(mm_from(f.dst.string()));
+    REQUIRE(!r2.ok());
+    REQUIRE(f.seq->dir_path() == mm_from(f.src.string()));
+
+    fs::remove_all(blocker);
+
+    auto r3 = f.seq->set_dir_path_and_move(mm_from(f.dst.string()));
+    REQUIRE(r3.ok());
+    REQUIRE(f.seq->dir_path() == mm_from(f.dst.string()));
+
+    for (int id = 1; id <= 3; ++id)
+    {
+        REQUIRE(fs::exists(index_dir(f.dst) / node_filename(id)));
+        REQUIRE(!fs::exists(index_dir(f.src) / node_filename(id)));
+        auto ro = f.seq->get_ro_hdl(0, id);
+        REQUIRE(!ro.has_error());
+        REQUIRE(ro.value() != nullptr);
+    }
+}
+
+} // namespace
+
+TEST_CASE("sqlite3_sequence - failed migration at the first node keeps the source dir active", "[sqlite3_sequence]")
+{
+    verify_node_migration_failure(1);
+}
+
+TEST_CASE("sqlite3_sequence - failed migration at the middle node keeps the source dir active", "[sqlite3_sequence]")
+{
+    verify_node_migration_failure(2);
+}
+
+TEST_CASE("sqlite3_sequence - failed migration at the last node keeps the source dir active", "[sqlite3_sequence]")
+{
+    verify_node_migration_failure(3);
+}
+
+TEST_CASE("sqlite3_sequence - failed index dir creation keeps the source dir active", "[sqlite3_sequence]")
+{
+    SeqTempDir tmp;
+    const fs::path src = tmp.path / "src";
+    const fs::path dst = tmp.path / "dst";
+    fs::create_directories(index_dir(src));
+    fs::create_directories(dst);
+    for (int id = 1; id <= 3; ++id)
+        write_text(index_dir(src) / node_filename(id), "data" + std::to_string(id));
+
+    // a plain file where the destination index directory should be created
+    write_text(dst / "0000000000000000", "blocker");
+
+    auto seq = std::make_shared<seq_t>();
+    REQUIRE(seq->set_dir_path(mm_from(src.string())).ok());
+
+    auto r1 = seq->set_dir_path_and_move(mm_from(dst.string()));
+    REQUIRE(!r1.ok());
+    REQUIRE(seq->dir_path() == mm_from(src.string()));
+
+    auto r2 = seq->set_dir_path_and_move(mm_from(dst.string()));
+    REQUIRE(!r2.ok());
+
+    fs::remove(dst / "0000000000000000");
+
+    auto r3 = seq->set_dir_path_and_move(mm_from(dst.string()));
+    REQUIRE(r3.ok());
+    REQUIRE(seq->dir_path() == mm_from(dst.string()));
+
+    for (int id = 1; id <= 3; ++id)
+    {
+        REQUIRE(fs::exists(index_dir(dst) / node_filename(id)));
+        REQUIRE(!fs::exists(index_dir(src) / node_filename(id)));
+    }
+}
