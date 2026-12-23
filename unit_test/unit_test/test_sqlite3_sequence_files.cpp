@@ -4,10 +4,12 @@
 
 #include <ghc/filesystem.hpp>
 
+#include <atomic>
 #include <chrono>
 #include <fstream>
 #include <iterator>
 #include <string>
+#include <thread>
 
 namespace fs = ghc::filesystem;
 
@@ -978,4 +980,73 @@ TEST_CASE("sqlite3_sequence - R07 size-limit cleanup, seq destroyed early, both 
 TEST_CASE("sqlite3_sequence - R07 size-limit cleanup, seq destroyed early, both handles, ro released first", "[sqlite3_sequence][R07]")
 {
     r07_verify(r07_cleanup::limit, r07_handles::both_ro_first, true);
+}
+
+TEST_CASE("sqlite3_sequence - R07 deferred delete survives a concurrent non-creating open", "[sqlite3_sequence][R07]")
+{
+    const int rounds = 20;
+    int leftover_rounds = 0;
+
+    for (int round = 0; round < rounds; ++round) {
+        SeqTempDir tmp;
+        const fs::path root = tmp.path / "seq";
+        const fs::path db = root / "0000000000000000" / "node.0000000000000001.db";
+
+        std::error_code ec;
+        fs::create_directories(root, ec);
+        REQUIRE(!ec);
+
+        auto seq = std::make_shared<seq_t>();
+        REQUIRE(seq->set_dir_path(mm_from(root.string())).ok());
+        seq->set_open_after_create_table_cb(
+            [](const mmbkpp::strg::sqlite3_hdl_sptr& _hdl,
+               const memepp::string& _table_name,
+               seq_t::index_id_t,
+               seq_t::node_id_t)
+            {
+                auto cmd = fmt::format(
+                    "CREATE TABLE IF NOT EXISTS {} (v TEXT)", _table_name);
+                _hdl->do_write(cmd.c_str());
+            });
+
+        mmbkpp::strg::sqlite3_hdl_sptr hdl;
+        {
+            auto r = seq->get_rw_hdl(0, 1, true);
+            REQUIRE(!r.has_error());
+            hdl = r.value();
+        }
+
+        auto cleaned = seq->try_clean_dir_by_removing_out_of_range(2, MMINT_MAX);
+        REQUIRE(cleaned.has_value());
+        REQUIRE(cleaned.value() == 1);
+        REQUIRE(fs::exists(db));
+
+        // Race the release of the last business handle against non-creating
+        // opens, which take the wait_for_remove -> try_remove path while the
+        // closing handle is still inside sqlite3_close().
+        std::atomic<bool> go{ false };
+        std::thread releaser([&] {
+            while (!go.load())
+                std::this_thread::yield();
+            hdl.reset();
+        });
+        std::thread opener([&] {
+            while (!go.load())
+                std::this_thread::yield();
+            for (int i = 0; i < 40; ++i) {
+                auto r = seq->get_rw_hdl(0, 1, false);
+                (void)r;
+                std::this_thread::yield();
+            }
+        });
+        go.store(true);
+        releaser.join();
+        opener.join();
+
+        if (fs::exists(db))
+            ++leftover_rounds;
+    }
+
+    INFO("leftover_rounds=" << leftover_rounds << " of " << rounds);
+    REQUIRE(leftover_rounds == 0);
 }

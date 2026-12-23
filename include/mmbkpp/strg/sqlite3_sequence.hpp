@@ -240,6 +240,21 @@ private:
             removal_claimed_ = true;
             return true;
         }
+
+        void release_removal_claim()
+        {
+            std::lock_guard<std::mutex> locker(mtx_);
+            removal_claimed_ = false;
+        }
+
+        // True while at least one handle object has not finished its close
+        // callback yet (including a handle whose destructor is still inside
+        // sqlite3_close()). Such a file must not be removed yet.
+        bool has_live_hdls() const
+        {
+            std::lock_guard<std::mutex> locker(mtx_);
+            return live_hdl_count_ > 0;
+        }
     };
 
     struct __hdl_onclose_data
@@ -421,6 +436,8 @@ inline mgpp::err sqlite3_sequence::__node_info::try_remove()
     std::unique_lock<std::mutex> locker{ mtx_ };
     if (has_hdl_ref__st())
         return mgpp::err{ MGEC__BUSY };
+    if (close_state_ && close_state_->has_live_hdls())
+        return mgpp::err{ MGEC__BUSY };
 
     memepp::string src_path;
     do {
@@ -443,6 +460,8 @@ inline mgpp::err sqlite3_sequence::__node_info::try_remove()
         //     fmt::format("try_remove; remove file operations: file_path='{}'", src_path)));
         remove_sqlite_file(native_src_path, ecode);
     }
+    if (ecode && close_state_)
+        close_state_->release_removal_claim();
     
     return mgpp::into_err(ecode);
 }
@@ -2441,7 +2460,11 @@ inline void sqlite3_sequence::on_close_hdl(const std::shared_ptr<void>& _userdat
             // and only one removal path may run for this node.
             if (remaining_hdls == 0
                 && (!data->close_state_ || data->close_state_->claim_removal()))
+            {
                 remove_sqlite_file(mm_to<memepp::native_string>(old_filepath), ec);
+                if (ec && data->close_state_)
+                    data->close_state_->release_removal_claim();
+            }
         }
         else if (db_status == dbfile_status_t::wait_for_move) {
             rename_sqlite_file(
@@ -2652,6 +2675,8 @@ inline void sqlite3_sequence::on_close_hdl(const std::shared_ptr<void>& _userdat
                 seq->log(level_t::error, mm_view(fmt::format(
                     "on_close_hdl; remove failed; path='{}', error='{}'",
                     old_filepath, ecode.message())));
+                if (data->close_state_)
+                    data->close_state_->release_removal_claim();
             }
         }
     }
