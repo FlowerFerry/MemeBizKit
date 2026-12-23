@@ -581,3 +581,76 @@ TEST_CASE("sqlite3_sequence - deferred migration completes after the last handle
     REQUIRE(val == "original");
     REQUIRE(code == 0);
 }
+
+namespace {
+
+std::string read_raw_db(const fs::path& _db, const char* _sql, int& _rows, int& _rc)
+{
+    _rows = 0;
+    _rc = 0;
+    sqlite3* db = nullptr;
+    if (::sqlite3_open(_db.string().c_str(), &db) != SQLITE_OK)
+    {
+        if (db)
+            ::sqlite3_close(db);
+        _rc = -1;
+        return {};
+    }
+
+    std::string first;
+    char* errmsg = nullptr;
+    auto cb = [](void* arg, int cols, char** vals, char**) -> int {
+        auto* ctx = static_cast<std::pair<int*, std::string*>*>(arg);
+        if (ctx->second->empty() && cols > 0 && vals[0])
+            *ctx->second = vals[0];
+        ++(*ctx->first);
+        return 0;
+    };
+    std::pair<int*, std::string*> ctx{ &_rows, &first };
+    _rc = ::sqlite3_exec(db, _sql, cb, &ctx, &errmsg);
+    ::sqlite3_free(errmsg);
+    ::sqlite3_close(db);
+    return first;
+}
+
+} // namespace
+
+TEST_CASE("sqlite3_sequence - delayed copy only copies the main database file", "[sqlite3_sequence]")
+{
+    SeqMoveFixture f;
+    f.create_node(1);
+
+    auto h_rw = f.seq->get_rw_hdl(0, 1).value();
+    REQUIRE(h_rw != nullptr);
+    REQUIRE(h_rw->do_write("CREATE TABLE t (v TEXT);").code() == 0);
+    REQUIRE(h_rw->do_write("INSERT INTO t(v) VALUES('original');").code() == 0);
+
+    auto c = f.seq->copy_all_to_path(mm_from(f.dst.string()));
+    REQUIRE(c.ok());
+
+    // Closing the handle runs the delayed copies.
+    h_rw.reset();
+
+    const fs::path dst_db = index_dir(f.dst) / node_filename(1);
+    REQUIRE(fs::exists(dst_db));
+
+    // -wal/-shm are handled by copy_sqlite_file() together with the main
+    // database, never queued as separate node copies. After the source
+    // handle closed, the source WAL has been checkpointed away, so the
+    // destination must not contain the main database copied under those names.
+    REQUIRE(!fs::exists(with_suffix(dst_db, "-wal")));
+    REQUIRE(!fs::exists(with_suffix(dst_db, "-shm")));
+
+    int rows = 0, rc = 0;
+    auto integrity = read_raw_db(dst_db, "PRAGMA integrity_check;", rows, rc);
+    REQUIRE(rc == 0);
+    REQUIRE(rows >= 1);
+    REQUIRE(integrity == "ok");
+
+    rows = 0;
+    rc = 0;
+    auto val = read_raw_db(dst_db, "SELECT v FROM t;", rows, rc);
+    REQUIRE(rc == 0);
+    REQUIRE(rows == 1);
+    REQUIRE(val == "original");
+}

@@ -1039,6 +1039,11 @@ inline mgpp::err sqlite3_sequence::copy_all_to_path(const memepp::string& _path)
 
             std::unique_lock<std::mutex> node_locker(node_info->mtx_);
             auto node_filepath = node_info->filepath__st();
+            if (index_iter->path() != ghc::filesystem::path{ mm_into<memepp::native_string>(node_filepath) })
+            {
+                node_locker.unlock();
+                continue;
+            }
 
             if (node_info->has_hdl_ref__st())
             {
