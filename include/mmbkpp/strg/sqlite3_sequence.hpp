@@ -235,6 +235,9 @@ private:
         node_id_t  node_id_;
         bool is_readonly_;
         std::weak_ptr<sqlite3_sequence> seq_;
+        // The concrete node instance this handle was opened for; keeps the
+        // close callback bound to that instance instead of looking it up by ids.
+        std::weak_ptr<void> node_info_;
         
         // mutex to protect concurrent access
         mutable std::mutex mtx_;
@@ -808,14 +811,6 @@ inline mgpp::err sqlite3_sequence::set_dir_path_and_move(const memepp::string& _
             }
         }
         node_locker.unlock();
-
-        {
-            std::unique_lock<std::mutex> locker(mtx_);
-            old_nodes_.emplace_back(node_info);
-        }
-        std::unique_lock<std::mutex> index_locker(index_info->mtx_);
-        index_info->nodes_.erase(node_id);
-        index_locker.unlock();
     }
 
     return mgpp::err::make_ok();
@@ -1479,6 +1474,7 @@ inline outcome::checked<sqlite3_hdl_sptr, mgpp::err>
     data->index_id_ = _index;
     data->node_id_  = _node;
     data->is_readonly_ = _is_readonly;
+    data->node_info_ = node_info;
     {
         std::lock_guard<std::mutex> data_lock(data->mtx_);
         data->dbfile_status_ = node_info->db_file_status__st();
@@ -2273,7 +2269,66 @@ inline void sqlite3_sequence::on_close_hdl(const std::shared_ptr<void>& _userdat
     }
     
     auto new_filepath = seq->filepath(data->index_id_, data->node_id_);
-    
+
+    // A handle remembers the concrete node instance it was opened for. If that
+    // instance is waiting for its open handles to close, the last handle to
+    // close performs the deferred move here.
+    auto closing_node = std::static_pointer_cast<__node_info>(data->node_info_.lock());
+    if (closing_node
+        && closing_node->db_file_status__st() == dbfile_status_t::wait_for_move)
+    {
+        {
+            std::lock_guard<std::mutex> node_lock(closing_node->mtx_);
+            if (closing_node->has_hdl_ref__st())
+                return;   // another handle for this node is still open
+        }
+
+        auto new_dir = seq->dir_path();
+        memepp::string old_filepath;
+        std::vector<std::tuple<mgu_timestamp_t, memepp::string>> copy_to_list;
+        {
+            std::lock_guard<std::mutex> node_lock(closing_node->mtx_);
+            old_filepath = closing_node->filepath__st();
+            copy_to_list.swap(closing_node->copy_to_list_);
+        }
+
+        std::error_code ec;
+        for (auto& copy_to : copy_to_list)
+        {
+            copy_sqlite_file(
+                mm_to<memepp::native_string>(old_filepath),
+                mm_to<memepp::native_string>(std::get<1>(copy_to)),
+                ec);
+            if (ec)
+            {
+                seq->log(level_t::error, mm_view(fmt::format(
+                    "on_close_hdl; copy failed; from='{}', to='{}', error='{}'",
+                    old_filepath, std::get<1>(copy_to), ec.message())));
+            }
+        }
+
+        ec.clear();
+        rename_sqlite_file(
+            mm_to<memepp::native_string>(old_filepath),
+            mm_to<memepp::native_string>(new_filepath), ec);
+        if (ec)
+        {
+            seq->log(level_t::error, mm_view(fmt::format(
+                "on_close_hdl; deferred move failed; from='{}', to='{}', error='{}'",
+                old_filepath, new_filepath, ec.message())));
+            return;   // stay busy: do not let a reopen create a new database
+        }
+
+        {
+            std::lock_guard<std::mutex> node_lock(closing_node->mtx_);
+            closing_node->dir_path_ = new_dir;
+            closing_node->dbfile_status_ = dbfile_status_t::ok;
+            closing_node->hdl_status_ = hdl_status_t::ok;
+            closing_node->last_access_ts_ = mgu_timestamp_get();
+        }
+        return;
+    }
+
     std::unique_lock<std::mutex> locker(seq->mtx_);
     auto iit = seq->index_infos_.find(data->index_id_);
     if (iit == seq->index_infos_.end()) {

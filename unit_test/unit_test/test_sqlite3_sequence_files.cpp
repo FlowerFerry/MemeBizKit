@@ -481,3 +481,103 @@ TEST_CASE("sqlite3_sequence - failed index dir creation keeps the source dir act
         REQUIRE(!fs::exists(index_dir(src) / node_filename(id)));
     }
 }
+
+namespace {
+
+std::string read_table_v(const mmbkpp::strg::sqlite3_hdl_sptr& _hdl, int& _rows, int& _code)
+{
+    std::string value;
+    _rows = 0;
+    auto e = _hdl->do_read("SELECT v FROM t;", [&](int cols, char** vals, char**) {
+        ++_rows;
+        if (cols > 0 && vals[0])
+            value = vals[0];
+        return 0;
+    });
+    _code = (int)e.code();
+    return value;
+}
+
+} // namespace
+
+TEST_CASE("sqlite3_sequence - reopening a node during deferred migration reports busy", "[sqlite3_sequence]")
+{
+    SeqMoveFixture f;
+    f.create_node(1);
+
+    auto h_rw = f.seq->get_rw_hdl(0, 1).value();
+    REQUIRE(h_rw != nullptr);
+    REQUIRE(h_rw->do_write("PRAGMA journal_mode=DELETE;").code() == 0);
+    REQUIRE(h_rw->do_write("CREATE TABLE t (v TEXT);").code() == 0);
+    REQUIRE(h_rw->do_write("INSERT INTO t(v) VALUES('original');").code() == 0);
+
+    auto h_ro = f.seq->get_ro_hdl(0, 1).value();
+    REQUIRE(h_ro != nullptr);
+
+    auto m = f.seq->set_dir_path_and_move(mm_from(f.dst.string()));
+    REQUIRE(m.ok());
+    REQUIRE(f.seq->dir_path() == mm_from(f.dst.string()));
+
+    // The node is waiting for its open handles to close: the same (index,
+    // node) pair must not be reopened and must not create a new database.
+    auto again_rw = f.seq->get_rw_hdl(0, 1);
+    REQUIRE(again_rw.has_error());
+    REQUIRE(again_rw.error().code() == MGEC__BUSY);
+    auto again_ro = f.seq->get_ro_hdl(0, 1);
+    REQUIRE(again_ro.has_error());
+    REQUIRE(again_ro.error().code() == MGEC__BUSY);
+
+    // Release both handles; the deferred move completes and the original data
+    // is visible at the new location.
+    h_ro.reset();
+    h_rw.reset();
+
+    auto reopen = f.seq->get_ro_hdl(0, 1);
+    REQUIRE(!reopen.has_error());
+    REQUIRE(reopen.value() != nullptr);
+
+    int rows = 0, code = 0;
+    std::string val = read_table_v(reopen.value(), rows, code);
+    REQUIRE(rows == 1);
+    REQUIRE(val == "original");
+    REQUIRE(code == 0);
+}
+
+TEST_CASE("sqlite3_sequence - deferred migration completes after the last handle closes", "[sqlite3_sequence]")
+{
+    SeqMoveFixture f;
+    f.create_node(1);
+
+    auto h_rw = f.seq->get_rw_hdl(0, 1).value();
+    REQUIRE(h_rw != nullptr);
+    REQUIRE(h_rw->do_write("PRAGMA journal_mode=DELETE;").code() == 0);
+    REQUIRE(h_rw->do_write("CREATE TABLE t (v TEXT);").code() == 0);
+    REQUIRE(h_rw->do_write("INSERT INTO t(v) VALUES('original');").code() == 0);
+
+    auto h_ro = f.seq->get_ro_hdl(0, 1).value();
+    REQUIRE(h_ro != nullptr);
+
+    auto m = f.seq->set_dir_path_and_move(mm_from(f.dst.string()));
+    REQUIRE(m.ok());
+    REQUIRE(f.seq->dir_path() == mm_from(f.dst.string()));
+
+    // While a handle is still open the file stays at the source location.
+    REQUIRE(!fs::exists(index_dir(f.dst) / node_filename(1)));
+
+    h_ro.reset();
+    h_rw.reset();
+
+    // After the last handle closes the deferred move must have run.
+    REQUIRE(fs::exists(index_dir(f.dst) / node_filename(1)));
+    REQUIRE(!fs::exists(index_dir(f.src) / node_filename(1)));
+
+    auto reopen = f.seq->get_ro_hdl(0, 1);
+    REQUIRE(!reopen.has_error());
+    REQUIRE(reopen.value() != nullptr);
+
+    int rows = 0, code = 0;
+    std::string val = read_table_v(reopen.value(), rows, code);
+    REQUIRE(rows == 1);
+    REQUIRE(val == "original");
+    REQUIRE(code == 0);
+}
