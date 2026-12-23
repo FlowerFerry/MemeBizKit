@@ -1050,3 +1050,169 @@ TEST_CASE("sqlite3_sequence - R07 deferred delete survives a concurrent non-crea
     INFO("leftover_rounds=" << leftover_rounds << " of " << rounds);
     REQUIRE(leftover_rounds == 0);
 }
+
+namespace {
+
+struct R08SwitchFixture
+{
+    SeqTempDir tmp;
+    fs::path src;
+    fs::path dst;
+    fs::path src_db;
+    fs::path dst_index_dir;
+    fs::path dst_db;
+    std::shared_ptr<seq_t> seq;
+
+    R08SwitchFixture()
+        : src(tmp.path / "src")
+        , dst(tmp.path / "dst")
+        , src_db(index_dir(src) / node_filename(1))
+        , dst_index_dir(index_dir(dst))
+        , dst_db(index_dir(dst) / node_filename(1))
+    {
+        std::error_code ec;
+        fs::create_directories(src, ec);
+        REQUIRE(!ec);
+        fs::create_directories(dst, ec);
+        REQUIRE(!ec);
+
+        seq = std::make_shared<seq_t>();
+        REQUIRE(seq->set_dir_path(mm_from(src.string())).ok());
+        seq->set_open_after_create_table_cb(
+            [](const mmbkpp::strg::sqlite3_hdl_sptr& _hdl,
+               const memepp::string& _table_name,
+               seq_t::index_id_t,
+               seq_t::node_id_t)
+            {
+                auto cmd = fmt::format(
+                    "CREATE TABLE IF NOT EXISTS {} (v TEXT)", _table_name);
+                auto e = _hdl->do_write(cmd.c_str());
+                REQUIRE(e.code() == 0);
+            });
+    }
+};
+
+std::string r08_select_v(const mmbkpp::strg::sqlite3_hdl_sptr& _hdl)
+{
+    std::string value;
+    auto e = _hdl->do_read("SELECT v FROM data;", [&](int _cols, char** _vals, char**) {
+        if (_cols > 0 && _vals[0])
+            value = _vals[0];
+        return 0;
+    });
+    REQUIRE(e.code() == 0);
+    return value;
+}
+
+} // namespace
+
+TEST_CASE("sqlite3_sequence - R08 switching to an empty directory reinitializes an existing index", "[sqlite3_sequence][R08]")
+{
+    R08SwitchFixture f;
+
+    {
+        auto rw = f.seq->get_rw_hdl(0, 1, true);
+        REQUIRE(!rw.has_error());
+        REQUIRE(rw.value() != nullptr);
+        REQUIRE(rw.value()->do_write("INSERT INTO data(v) VALUES('fromA');").code() == 0);
+    }
+    REQUIRE(fs::exists(f.src_db));
+
+    auto sw = f.seq->set_dir_path(mm_from(f.dst.string()));
+    REQUIRE(sw.ok());
+    REQUIRE(f.seq->dir_path() == mm_from(f.dst.string()));
+
+    // The switch is "and nothing": the source database stays where it was
+    // and the destination is not touched until a node is accessed.
+    REQUIRE(fs::exists(f.src_db));
+    REQUIRE(!fs::exists(f.dst_index_dir));
+
+    // The same (index, node) pair must initialize the new directory like a
+    // first-time index: create the index directory and its database.
+    {
+        auto rw = f.seq->get_rw_hdl(0, 1, true);
+        REQUIRE(!rw.has_error());
+        REQUIRE(rw.value() != nullptr);
+        REQUIRE(fs::exists(f.dst_index_dir));
+        REQUIRE(fs::exists(f.dst_db));
+        REQUIRE(rw.value()->do_write("INSERT INTO data(v) VALUES('fromB');").code() == 0);
+        REQUIRE(r08_select_v(rw.value()) == "fromB");
+    }
+
+    {
+        int rows = 0;
+        int rc = 0;
+        const auto src_val = read_raw_db(f.src_db, "SELECT v FROM data;", rows, rc);
+        REQUIRE(rc == 0);
+        REQUIRE(rows == 1);
+        REQUIRE(src_val == "fromA");
+    }
+
+    // Switching back must also reinitialize against the source directory.
+    auto back = f.seq->set_dir_path(mm_from(f.src.string()));
+    REQUIRE(back.ok());
+    REQUIRE(f.seq->dir_path() == mm_from(f.src.string()));
+
+    auto ro = f.seq->get_ro_hdl(0, 1);
+    REQUIRE(!ro.has_error());
+    REQUIRE(ro.value() != nullptr);
+    REQUIRE(r08_select_v(ro.value()) == "fromA");
+}
+
+TEST_CASE("sqlite3_sequence - R08 switching with an open node handle keeps both directories usable", "[sqlite3_sequence][R08]")
+{
+    R08SwitchFixture f;
+
+    mmbkpp::strg::sqlite3_hdl_sptr old_rw;
+    {
+        auto rw = f.seq->get_rw_hdl(0, 1, true);
+        REQUIRE(!rw.has_error());
+        old_rw = rw.value();
+        REQUIRE(old_rw != nullptr);
+        REQUIRE(old_rw->do_write("INSERT INTO data(v) VALUES('fromA');").code() == 0);
+    }
+
+    auto sw = f.seq->set_dir_path(mm_from(f.dst.string()));
+    REQUIRE(sw.ok());
+    REQUIRE(f.seq->dir_path() == mm_from(f.dst.string()));
+    REQUIRE(fs::exists(f.src_db));
+
+    // The same (index, node) pair in the new directory must create its own
+    // index directory and database even while the old handle is still open.
+    {
+        auto rw = f.seq->get_rw_hdl(0, 1, true);
+        REQUIRE(!rw.has_error());
+        REQUIRE(rw.value() != nullptr);
+        REQUIRE(fs::exists(f.dst_index_dir));
+        REQUIRE(fs::exists(f.dst_db));
+        REQUIRE(rw.value()->do_write("INSERT INTO data(v) VALUES('fromB');").code() == 0);
+        REQUIRE(r08_select_v(rw.value()) == "fromB");
+    }
+
+    // Closing the old handle must complete its own close without touching
+    // the source database or the new directory's state.
+    old_rw.reset();
+    REQUIRE(fs::exists(f.src_db));
+    REQUIRE(fs::exists(f.dst_db));
+
+    {
+        int rows = 0;
+        int rc = 0;
+        const auto src_val = read_raw_db(f.src_db, "SELECT v FROM data;", rows, rc);
+        REQUIRE(rc == 0);
+        REQUIRE(rows == 1);
+        REQUIRE(src_val == "fromA");
+    }
+
+    auto b_ro = f.seq->get_ro_hdl(0, 1);
+    REQUIRE(!b_ro.has_error());
+    REQUIRE(b_ro.value() != nullptr);
+    REQUIRE(r08_select_v(b_ro.value()) == "fromB");
+
+    auto back = f.seq->set_dir_path(mm_from(f.src.string()));
+    REQUIRE(back.ok());
+    auto ro = f.seq->get_ro_hdl(0, 1);
+    REQUIRE(!ro.has_error());
+    REQUIRE(ro.value() != nullptr);
+    REQUIRE(r08_select_v(ro.value()) == "fromA");
+}

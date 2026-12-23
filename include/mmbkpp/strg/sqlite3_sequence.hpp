@@ -920,87 +920,18 @@ inline mgpp::err sqlite3_sequence::set_dir_path_and_nothing(const memepp::string
     if (ecode && ecode != std::make_error_condition(std::errc::no_such_file_or_directory))
         return mgpp::into_err(ecode);
 
-    std::unique_lock<std::mutex> locker(mtx_);
-    if (index_infos_.empty()) {
-        dir_path_ = _path;
-        return mgpp::err::make_ok();
-    }
-
-    index_id_t curr_index_id = index_infos_.begin()->first;
-    dir_path_ = _path;
-    locker.unlock();
-
-    for (bool is_iloop = true; is_iloop; ) 
+    // Detach the whole index cache. Nodes cached for the old directory must
+    // not stay visible under the new one: a first access to the same index id
+    // has to go through the normal new-index path and create the index
+    // subdirectory under _path. Handles that still own an old node finish
+    // closing on their own (see on_close_hdl); nothing is moved or removed.
+    std::map<index_id_t, __index_info_sptr> detached;
     {
-        index_id_t next_index_id;
-        MEGOPP_UTIL__ON_SCOPE_CLEANUP([&]
-        {
-            curr_index_id = next_index_id;
-        });
-
-        locker.lock();
-        auto iit = index_infos_.find(curr_index_id);
-        if (iit == index_infos_.end())
-        {
-            locker.unlock();
-            break;
-        }
-        auto index_info = iit->second;
-        iit = std::next(iit);
-        if (iit == index_infos_.end()) {
-            is_iloop = false;
-            next_index_id = -1;
-        }
-        else {
-            next_index_id = iit->first;
-        }
-        locker.unlock();
-
-        std::unique_lock<std::mutex> index_locker(index_info->mtx_);
-        if (index_info->nodes_.empty())
-        {
-            index_locker.unlock();
-            locker.lock();
-            index_infos_.erase(curr_index_id);
-            locker.unlock();
-            continue;
-        }
-
-        auto curr_node_id = index_info->nodes_.begin()->first;
-        index_locker.unlock();
-
-        for (bool is_nloop = true; is_nloop;)
-        {
-            node_id_t next_node_id;
-            MEGOPP_UTIL__ON_SCOPE_CLEANUP([&]
-            {
-                curr_node_id = next_node_id;
-            });
-
-            index_locker.lock();
-            auto nit = index_info->nodes_.find(curr_node_id);
-            if (nit == index_info->nodes_.end())
-            {
-                index_locker.unlock();
-                break;
-            }
-            auto node_info = nit->second;
-            nit = std::next(nit);
-            if (nit == index_info->nodes_.end()) 
-            {
-                is_nloop = false;
-                next_node_id = -1;
-            }
-            else {
-                next_node_id = nit->first;
-            }
-            
-            index_info->nodes_.erase(curr_node_id);
-            index_locker.unlock();
-            
-        }
+        std::unique_lock<std::mutex> locker(mtx_);
+        dir_path_ = _path;
+        detached.swap(index_infos_);
     }
-    
+
     return mgpp::err::make_ok();
 }
 
@@ -2480,8 +2411,14 @@ inline void sqlite3_sequence::on_close_hdl(const std::shared_ptr<void>& _userdat
     // instance is waiting for its open handles to close, the last handle to
     // close performs the deferred move here.
     auto closing_node = std::static_pointer_cast<__node_info>(data->node_info_.lock());
-    if (closing_node
-        && closing_node->db_file_status__st() == dbfile_status_t::wait_for_move)
+    if (!closing_node) {
+        // The node this handle was opened for has been detached from the
+        // sequence (for example by a directory switch). Finish closing on the
+        // handle's own lifetime; the cache may already hold a different node
+        // for the same ids in another directory.
+        return;
+    }
+    if (closing_node->db_file_status__st() == dbfile_status_t::wait_for_move)
     {
         {
             std::lock_guard<std::mutex> node_lock(closing_node->mtx_);
@@ -2553,6 +2490,9 @@ inline void sqlite3_sequence::on_close_hdl(const std::shared_ptr<void>& _userdat
     }
 
     index_locker.unlock();
+
+    if (node_info && node_info != closing_node)
+        return;   // cache entry is a different node instance from another directory
 
     std::error_code ecode;
     // move operation
