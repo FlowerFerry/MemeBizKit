@@ -781,3 +781,201 @@ TEST_CASE("sqlite3_sequence - get_rw_hdl(false) does not recreate a database del
     REQUIRE(!created.has_error());
     REQUIRE(fs::exists(f.db));
 }
+
+namespace {
+
+enum class r07_cleanup
+{
+    range,
+    limit,
+};
+
+enum class r07_handles
+{
+    ro,
+    rw,
+    both_rw_first,
+    both_ro_first,
+};
+
+struct R07Fixture
+{
+    SeqTempDir tmp;
+    fs::path root;
+    fs::path db;
+    std::shared_ptr<seq_t> seq;
+    mmbkpp::strg::sqlite3_hdl_sptr rw;
+    mmbkpp::strg::sqlite3_hdl_sptr ro;
+
+    explicit R07Fixture(r07_handles _handles)
+        : root(tmp.path / "seq")
+        , db(root / "0000000000000000" / "node.0000000000000001.db")
+    {
+        std::error_code ec;
+        fs::create_directories(root, ec);
+        REQUIRE(!ec);
+
+        seq = std::make_shared<seq_t>();
+        REQUIRE(seq->set_dir_path(mm_from(root.string())).ok());
+        seq->set_open_after_create_table_cb(
+            [](const mmbkpp::strg::sqlite3_hdl_sptr& _hdl,
+               const memepp::string& _table_name,
+               seq_t::index_id_t,
+               seq_t::node_id_t)
+            {
+                auto cmd = fmt::format(
+                    "CREATE TABLE IF NOT EXISTS {} (v TEXT)", _table_name);
+                _hdl->do_write(cmd.c_str());
+            });
+
+        if (_handles == r07_handles::ro) {
+            {
+                auto r = seq->get_rw_hdl(0, 1, true);
+                REQUIRE(!r.has_error());
+            }
+            auto r = seq->get_ro_hdl(0, 1);
+            REQUIRE(!r.has_error());
+            ro = r.value();
+        }
+        else if (_handles == r07_handles::rw) {
+            auto r = seq->get_rw_hdl(0, 1, true);
+            REQUIRE(!r.has_error());
+            rw = r.value();
+        }
+        else {
+            auto r1 = seq->get_rw_hdl(0, 1, true);
+            REQUIRE(!r1.has_error());
+            rw = r1.value();
+            auto r2 = seq->get_ro_hdl(0, 1);
+            REQUIRE(!r2.has_error());
+            ro = r2.value();
+        }
+        REQUIRE(fs::exists(db));
+    }
+};
+
+void r07_verify(r07_cleanup _cleanup, r07_handles _handles, bool _destroy_seq_early)
+{
+    R07Fixture f(_handles);
+
+    if (_cleanup == r07_cleanup::range) {
+        auto cleaned = f.seq->try_clean_dir_by_removing_out_of_range(2, MMINT_MAX);
+        REQUIRE(cleaned.has_value());
+        REQUIRE(cleaned.value() == 1);
+    }
+    else {
+        f.seq->set_max_kb(0);
+        auto cleaned = f.seq->try_clean_dir_to_limit();
+        REQUIRE(cleaned.has_value());
+        REQUIRE(cleaned.value() == 1);
+    }
+
+    // The open business handle defers the deletion.
+    REQUIRE(fs::exists(f.db));
+
+    if (_destroy_seq_early) {
+        f.seq.reset();
+    }
+
+    if (_handles == r07_handles::both_rw_first) {
+        f.rw.reset();
+        REQUIRE(fs::exists(f.db));
+        f.ro.reset();
+    }
+    else if (_handles == r07_handles::both_ro_first) {
+        f.ro.reset();
+        REQUIRE(fs::exists(f.db));
+        f.rw.reset();
+    }
+    else {
+        f.rw.reset();
+        f.ro.reset();
+    }
+
+    // Once the last business handle is released, the deferred deletion must
+    // have removed the file: regardless of the cleanup path and of whether the
+    // sequence object was destroyed before the handle release.
+    REQUIRE(!fs::exists(f.db));
+}
+
+} // namespace
+
+TEST_CASE("sqlite3_sequence - R07 range cleanup, seq alive, ro handle", "[sqlite3_sequence][R07]")
+{
+    r07_verify(r07_cleanup::range, r07_handles::ro, false);
+}
+
+TEST_CASE("sqlite3_sequence - R07 range cleanup, seq alive, rw handle", "[sqlite3_sequence][R07]")
+{
+    r07_verify(r07_cleanup::range, r07_handles::rw, false);
+}
+
+TEST_CASE("sqlite3_sequence - R07 range cleanup, seq alive, both handles, rw released first", "[sqlite3_sequence][R07]")
+{
+    r07_verify(r07_cleanup::range, r07_handles::both_rw_first, false);
+}
+
+TEST_CASE("sqlite3_sequence - R07 range cleanup, seq alive, both handles, ro released first", "[sqlite3_sequence][R07]")
+{
+    r07_verify(r07_cleanup::range, r07_handles::both_ro_first, false);
+}
+
+TEST_CASE("sqlite3_sequence - R07 range cleanup, seq destroyed early, ro handle", "[sqlite3_sequence][R07]")
+{
+    r07_verify(r07_cleanup::range, r07_handles::ro, true);
+}
+
+TEST_CASE("sqlite3_sequence - R07 range cleanup, seq destroyed early, rw handle", "[sqlite3_sequence][R07]")
+{
+    r07_verify(r07_cleanup::range, r07_handles::rw, true);
+}
+
+TEST_CASE("sqlite3_sequence - R07 range cleanup, seq destroyed early, both handles, rw released first", "[sqlite3_sequence][R07]")
+{
+    r07_verify(r07_cleanup::range, r07_handles::both_rw_first, true);
+}
+
+TEST_CASE("sqlite3_sequence - R07 range cleanup, seq destroyed early, both handles, ro released first", "[sqlite3_sequence][R07]")
+{
+    r07_verify(r07_cleanup::range, r07_handles::both_ro_first, true);
+}
+
+TEST_CASE("sqlite3_sequence - R07 size-limit cleanup, seq alive, ro handle", "[sqlite3_sequence][R07]")
+{
+    r07_verify(r07_cleanup::limit, r07_handles::ro, false);
+}
+
+TEST_CASE("sqlite3_sequence - R07 size-limit cleanup, seq alive, rw handle", "[sqlite3_sequence][R07]")
+{
+    r07_verify(r07_cleanup::limit, r07_handles::rw, false);
+}
+
+TEST_CASE("sqlite3_sequence - R07 size-limit cleanup, seq alive, both handles, rw released first", "[sqlite3_sequence][R07]")
+{
+    r07_verify(r07_cleanup::limit, r07_handles::both_rw_first, false);
+}
+
+TEST_CASE("sqlite3_sequence - R07 size-limit cleanup, seq alive, both handles, ro released first", "[sqlite3_sequence][R07]")
+{
+    r07_verify(r07_cleanup::limit, r07_handles::both_ro_first, false);
+}
+
+TEST_CASE("sqlite3_sequence - R07 size-limit cleanup, seq destroyed early, ro handle", "[sqlite3_sequence][R07]")
+{
+    r07_verify(r07_cleanup::limit, r07_handles::ro, true);
+}
+
+TEST_CASE("sqlite3_sequence - R07 size-limit cleanup, seq destroyed early, rw handle", "[sqlite3_sequence][R07]")
+{
+    r07_verify(r07_cleanup::limit, r07_handles::rw, true);
+}
+
+TEST_CASE("sqlite3_sequence - R07 size-limit cleanup, seq destroyed early, both handles, rw released first", "[sqlite3_sequence][R07]")
+{
+    r07_verify(r07_cleanup::limit, r07_handles::both_rw_first, true);
+}
+
+TEST_CASE("sqlite3_sequence - R07 size-limit cleanup, seq destroyed early, both handles, ro released first", "[sqlite3_sequence][R07]")
+{
+    r07_verify(r07_cleanup::limit, r07_handles::both_ro_first, true);
+}

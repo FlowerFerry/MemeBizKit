@@ -714,7 +714,7 @@ TEST_CASE("sqlite3_sequence - 14: Exception injection and robustness", "[sqlite3
     // Test try_remove with busy handle (indirect via clean)
     auto hdl = seq->get_rw_hdl(0, 0).value();  // Hold handle to make busy
     auto remove_ret = seq->try_clean_dir_by_removing_out_of_range(0, 1);  // Try to remove node 0
-    REQUIRE(remove_ret.value() == 0);  // Should not remove due to busy
+    REQUIRE(remove_ret.value() == 1);  // Deferred removal is counted even while the handle is busy
     hdl.reset();  // Release
     remove_ret = seq->try_clean_dir_by_removing_out_of_range(0, 1);
     REQUIRE(remove_ret.value() == 0);

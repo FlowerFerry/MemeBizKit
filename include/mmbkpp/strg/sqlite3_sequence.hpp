@@ -222,6 +222,26 @@ private:
         sqlite3_hdl_sptr rw;
     };
 
+    struct __node_close_state
+    {
+        mutable std::mutex mtx_;
+        int live_hdl_count_ = 0;
+        dbfile_status_t pending_status_ = dbfile_status_t::ok;
+        memepp::string pending_filepath_;
+        bool removal_claimed_ = false;
+
+        // Ensures that only one thread performs the physical file removal for
+        // this node (cleanup, try_remove and handle-close paths can race).
+        bool claim_removal()
+        {
+            std::lock_guard<std::mutex> locker(mtx_);
+            if (removal_claimed_)
+                return false;
+            removal_claimed_ = true;
+            return true;
+        }
+    };
+
     struct __hdl_onclose_data
     {
         __hdl_onclose_data()
@@ -238,6 +258,10 @@ private:
         // The concrete node instance this handle was opened for; keeps the
         // close callback bound to that instance instead of looking it up by ids.
         std::weak_ptr<void> node_info_;
+        // Shared pending-operation state for all handles of this node; survives
+        // destruction of the sequence so the close callback can still tell
+        // whether the file has to be removed and whether this is the last close.
+        std::shared_ptr<__node_close_state> close_state_;
         
         // mutex to protect concurrent access
         mutable std::mutex mtx_;
@@ -260,7 +284,9 @@ private:
             , dbfile_status_(dbfile_status_t::ok)
             , hdl_status_(hdl_status_t::ok)
             //, old_action_(old_action_t::none)
-        {}
+        {
+            close_state_ = std::make_shared<__node_close_state>();
+        }
 
         inline constexpr index_id_t index_id__st() const noexcept { return index_id_; }
         inline constexpr node_id_t node_id__st() const noexcept { return node_id_; }
@@ -351,6 +377,8 @@ private:
         memepp::string file_suffix_;
         
         std::vector<std::tuple<mgu_timestamp_t, memepp::string>> copy_to_list_;
+        std::shared_ptr<__node_close_state> close_state_;
+        bool removing_ = false;
     };
     using __node_info_sptr = std::shared_ptr<__node_info>;
 
@@ -360,6 +388,12 @@ private:
         std::map<node_id_t, __node_info_sptr> nodes_;
     };
     using __index_info_sptr = std::shared_ptr<__index_info>;
+
+    // Mark the node for deferred removal, register the pending state in the
+    // close data of every live handle and release the internal handle
+    // references. Caller must hold _node_info->mtx_ and keep the returned
+    // tuple alive until after that mutex is unlocked.
+    __hdl_tuple defer_remove_file(const __node_info_sptr& _node_info);
 
     mutable std::mutex mtx_;
     mmint_t max_kb_;
@@ -400,6 +434,9 @@ inline mgpp::err sqlite3_sequence::__node_info::try_remove()
     
     auto native_src_path = mm_to<memepp::native_string>(src_path);
     std::error_code ecode;
+    if (close_state_ && !close_state_->claim_removal())
+        return mgpp::err{ MGEC__OK };
+
     if (ghc::filesystem::exists(native_src_path, ecode) && !ecode)
     {
         // log(level_t::trace, mm_view(
@@ -454,6 +491,43 @@ inline mgpp::err sqlite3_sequence::__node_info::try_copy_to(const memepp::string
         return mgpp::into_err(ecode);
 
     return mgpp::err{ MGEC__OK };
+}
+
+inline sqlite3_sequence::__hdl_tuple
+    sqlite3_sequence::defer_remove_file(const __node_info_sptr& _node_info)
+{
+    auto fpath = _node_info->filepath__st();
+    _node_info->dbfile_status_ = dbfile_status_t::wait_for_remove;
+    _node_info->hdl_status_ = hdl_status_t::unavailabled;
+
+    auto state = _node_info->close_state_;
+    if (state) {
+        std::lock_guard<std::mutex> locker(state->mtx_);
+        state->pending_status_ = dbfile_status_t::wait_for_remove;
+        state->pending_filepath_ = fpath;
+    }
+
+    auto register_close_data = [&](const sqlite3_hdl_sptr& _hdl)
+    {
+        if (!_hdl)
+            return;
+        auto userdata = _hdl->userdata();
+        if (!userdata)
+            return;
+        auto data = std::static_pointer_cast<__hdl_onclose_data>(userdata);
+        std::lock_guard<std::mutex> locker(data->mtx_);
+        data->dbfile_status_ = dbfile_status_t::wait_for_remove;
+        data->old_filepath_ = fpath;
+    };
+
+    register_close_data(_node_info->s_ro_hdl_);
+    register_close_data(_node_info->s_rw_hdl_);
+    if (!_node_info->s_ro_hdl_)
+        register_close_data(_node_info->w_ro_hdl_.lock());
+    if (!_node_info->s_rw_hdl_)
+        register_close_data(_node_info->w_rw_hdl_.lock());
+
+    return _node_info->release_hdl__st();
 }
 
 sqlite3_sequence::sqlite3_sequence()
@@ -1498,6 +1572,11 @@ inline outcome::checked<sqlite3_hdl_sptr, mgpp::err>
     data->node_id_  = _node;
     data->is_readonly_ = _is_readonly;
     data->node_info_ = node_info;
+    data->close_state_ = node_info->close_state_;
+    if (data->close_state_) {
+        std::lock_guard<std::mutex> state_locker(data->close_state_->mtx_);
+        ++data->close_state_->live_hdl_count_;
+    }
     {
         std::lock_guard<std::mutex> data_lock(data->mtx_);
         data->dbfile_status_ = node_info->db_file_status__st();
@@ -1769,25 +1848,40 @@ outcome::checked<sqlite3_sequence::count_t, mgpp::err>
             index_locker.unlock();
 
             std::unique_lock<std::mutex> node_locker(node_info->mtx_);
-            if (node_info->has_hdl_ref__st())
+            if (node_info->db_file_status__st() == dbfile_status_t::wait_for_remove
+                || node_info->removing_
+                || node_info->hdl_status__st() == hdl_status_t::opening
+                || node_info->hdl_status__st() == hdl_status_t::busy)
             {
-                node_info->dbfile_status_ = dbfile_status_t::wait_for_remove;
-                node_info->hdl_status_ = hdl_status_t::unavailabled;
+                // Another cleanup, open or close path is already handling this
+                // node; it is serialized through the node mutex below.
                 node_locker.unlock();
-                log(level_t::trace, mm_view(
-                    fmt::format("try_clean_dir_to_limit; remove file operations; wait for remove; file_path='{}'", node_info->filepath__st())));
                 continue;
             }
 
-            auto fpath = node_info->filepath__st();
-            do {
-                sqlite3_hdl_sptr ro_hdl;
-                sqlite3_hdl_sptr rw_hdl;
-                ro_hdl.swap(node_info->s_ro_hdl_);
-                rw_hdl.swap(node_info->s_rw_hdl_);
+            if (node_info->has_hdl_ref__st())
+            {
+                auto fpath = node_info->filepath__st();
+                auto hdls = defer_remove_file(node_info);
+                (void)hdls;
+                ++count;
                 node_locker.unlock();
-            } while (0);
+                log(level_t::trace, mm_view(
+                    fmt::format("try_clean_dir_to_limit; remove file operations; wait for remove; file_path='{}'", fpath)));
+                continue;
+            }
 
+            // No external business handle: remove immediately. Mark the node
+            // unavailable before unlocking so a concurrent get_hdl cannot open
+            // the database while the file is being deleted.
+            auto fpath = node_info->filepath__st();
+            node_info->removing_ = true;
+            node_info->hdl_status_ = hdl_status_t::unavailabled;
+            {
+                auto hdls = node_info->release_hdl__st();
+                (void)hdls;
+                node_locker.unlock();
+            }
 
             auto native_fpath = mm_to<memepp::native_string>(fpath);
             if (ghc::filesystem::exists(native_fpath, ecode) && !ecode)
@@ -1805,6 +1899,13 @@ outcome::checked<sqlite3_sequence::count_t, mgpp::err>
                 if (erase_it != index_info->nodes_.end() && erase_it->second == node_info)
                     index_info->nodes_.erase(erase_it);
                 index_locker.unlock();
+            }
+            else
+            {
+                node_locker.lock();
+                node_info->removing_ = false;
+                node_info->hdl_status_ = hdl_status_t::ok;
+                node_locker.unlock();
             }
             ++count;
         }
@@ -1938,26 +2039,41 @@ outcome::checked<sqlite3_sequence::count_t, mgpp::err>
             index_locker.unlock();
 
             std::unique_lock<std::mutex> node_locker(node_info->mtx_);
-            if (node_info->has_hdl_ref__st())
+            if (node_info->db_file_status__st() == dbfile_status_t::wait_for_remove
+                || node_info->removing_
+                || node_info->hdl_status__st() == hdl_status_t::opening
+                || node_info->hdl_status__st() == hdl_status_t::busy)
             {
-                sqlite3_hdl_sptr ro_hdl;
-                sqlite3_hdl_sptr rw_hdl;
-                ro_hdl.swap(node_info->s_ro_hdl_);
-                rw_hdl.swap(node_info->s_rw_hdl_);
-                
-                node_info->dbfile_status_ = dbfile_status_t::wait_for_remove;
-                node_info->hdl_status_ = hdl_status_t::unavailabled;
+                // Another cleanup, open or close path is already handling this
+                // node; it is serialized through the node mutex below.
                 node_locker.unlock();
                 continue;
             }
 
-            do {
-                sqlite3_hdl_sptr ro_hdl;
-                sqlite3_hdl_sptr rw_hdl;
-                ro_hdl.swap(node_info->s_ro_hdl_);
-                rw_hdl.swap(node_info->s_rw_hdl_);
+            if (node_info->has_hdl_ref__st())
+            {
+                auto fpath = node_info->filepath__st();
+                auto hdls = defer_remove_file(node_info);
+                (void)hdls;
+                ++count;
                 node_locker.unlock();
-            } while (0);
+                log(level_t::trace, mm_view(
+                    fmt::format("try_clean_dir_by_removing_out_of_range; "
+                        "remove file operations; wait for remove; file_path='{}'", fpath)));
+                continue;
+            }
+
+            // No external business handle: remove immediately. Mark the node
+            // unavailable before unlocking so a concurrent get_hdl cannot open
+            // the database while the file is being deleted.
+            auto fpath = node_info->filepath__st();
+            node_info->removing_ = true;
+            node_info->hdl_status_ = hdl_status_t::unavailabled;
+            {
+                auto hdls = node_info->release_hdl__st();
+                (void)hdls;
+                node_locker.unlock();
+            }
             
             if (ghc::filesystem::exists(path.second, ecode) && !ecode)
             {
@@ -1975,6 +2091,13 @@ outcome::checked<sqlite3_sequence::count_t, mgpp::err>
                 if (erase_it != index_info->nodes_.end() && erase_it->second == node_info)
                     index_info->nodes_.erase(erase_it);
                 index_locker.unlock();
+            }
+            else
+            {
+                node_locker.lock();
+                node_info->removing_ = false;
+                node_info->hdl_status_ = hdl_status_t::ok;
+                node_locker.unlock();
             }
             ++count;
         }
@@ -2269,6 +2392,18 @@ inline void sqlite3_sequence::on_close_hdl(const std::shared_ptr<void>& _userdat
         return;
     }
 
+    int remaining_hdls = 0;
+    dbfile_status_t pending_status = dbfile_status_t::ok;
+    memepp::string pending_filepath;
+    if (data->close_state_) {
+        std::lock_guard<std::mutex> state_locker(data->close_state_->mtx_);
+        if (data->close_state_->live_hdl_count_ > 0)
+            --data->close_state_->live_hdl_count_;
+        remaining_hdls = data->close_state_->live_hdl_count_;
+        pending_status = data->close_state_->pending_status_;
+        pending_filepath = data->close_state_->pending_filepath_;
+    }
+
     auto seq = data->seq_.lock();
     if (!seq) {
         // process file operations using persistent data when seq_ is expired
@@ -2285,6 +2420,11 @@ inline void sqlite3_sequence::on_close_hdl(const std::shared_ptr<void>& _userdat
             copy_to_list.swap(data->copy_to_list_);
         }
 
+        if (pending_status == dbfile_status_t::wait_for_remove) {
+            db_status = pending_status;
+            old_filepath = pending_filepath;
+        }
+
         // Honour deferred copies before any pending remove/move touches the
         // source file.
         for (auto& copy_to : copy_to_list)
@@ -2297,7 +2437,11 @@ inline void sqlite3_sequence::on_close_hdl(const std::shared_ptr<void>& _userdat
         }
 
         if (db_status == dbfile_status_t::wait_for_remove) {
-            remove_sqlite_file(mm_to<memepp::native_string>(old_filepath), ec);
+            // Only the last handle of the node performs the deferred removal,
+            // and only one removal path may run for this node.
+            if (remaining_hdls == 0
+                && (!data->close_state_ || data->close_state_->claim_removal()))
+                remove_sqlite_file(mm_to<memepp::native_string>(old_filepath), ec);
         }
         else if (db_status == dbfile_status_t::wait_for_move) {
             rename_sqlite_file(
@@ -2499,13 +2643,16 @@ inline void sqlite3_sequence::on_close_hdl(const std::shared_ptr<void>& _userdat
     // remove operation
     if (!has_hdl && db_remove)
     {
-        seq->log(level_t::trace, mm_view(
-            fmt::format("on_close_hdl; remove file operations; file_path='{}'", old_filepath)));
-        remove_sqlite_file(mm_to<memepp::native_string>(old_filepath), ecode);
-        if (ecode) {
-            seq->log(level_t::error, mm_view(fmt::format(
-                "on_close_hdl; remove failed; path='{}', error='{}'",
-                old_filepath, ecode.message())));
+        if (!data->close_state_ || data->close_state_->claim_removal())
+        {
+            seq->log(level_t::trace, mm_view(
+                fmt::format("on_close_hdl; remove file operations; file_path='{}'", old_filepath)));
+            remove_sqlite_file(mm_to<memepp::native_string>(old_filepath), ecode);
+            if (ecode) {
+                seq->log(level_t::error, mm_view(fmt::format(
+                    "on_close_hdl; remove failed; path='{}', error='{}'",
+                    old_filepath, ecode.message())));
+            }
         }
     }
 
