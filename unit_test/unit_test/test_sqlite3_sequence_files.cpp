@@ -654,3 +654,130 @@ TEST_CASE("sqlite3_sequence - delayed copy only copies the main database file", 
     REQUIRE(rows == 1);
     REQUIRE(val == "original");
 }
+
+namespace {
+
+struct SeqHdlCreateFixture
+{
+    SeqTempDir tmp;
+    fs::path root;
+    fs::path db;
+    std::shared_ptr<seq_t> seq;
+
+    SeqHdlCreateFixture()
+        : root(tmp.path / "seq")
+        , db(root / "0000000000000000" / "node.0000000000000001.db")
+    {
+        std::error_code ec;
+        fs::create_directories(root, ec);
+        REQUIRE(!ec);
+
+        seq = std::make_shared<seq_t>();
+        REQUIRE(seq->set_dir_path(mm_from(root.string())).ok());
+        seq->set_open_after_create_table_cb(
+            [](const mmbkpp::strg::sqlite3_hdl_sptr& _hdl,
+               const memepp::string& _table_name,
+               seq_t::index_id_t,
+               seq_t::node_id_t)
+            {
+                auto cmd = fmt::format(
+                    "CREATE TABLE IF NOT EXISTS {} (v TEXT)", _table_name);
+                _hdl->do_write(cmd.c_str());
+            });
+    }
+};
+
+// Create node 1 through the public API and release the caller's handle. The
+// node cache keeps its internal warm reference, the caller-side one is gone.
+void create_node_1(SeqHdlCreateFixture& _f)
+{
+    {
+        auto r = _f.seq->get_rw_hdl(0, 1, true);
+        REQUIRE(!r.has_error());
+        REQUIRE(r.value() != nullptr);
+    }
+    REQUIRE(fs::exists(_f.db));
+}
+
+} // namespace
+
+TEST_CASE("sqlite3_sequence - get_rw_hdl(false) on first access does not create the database", "[sqlite3_sequence]")
+{
+    SeqHdlCreateFixture f;
+    REQUIRE(!fs::exists(f.db));
+
+    auto r = f.seq->get_rw_hdl(0, 1, false);
+    REQUIRE(r.has_error());
+    REQUIRE(!fs::exists(f.db));
+
+    // Creation still works when it is explicitly allowed.
+    auto created = f.seq->get_rw_hdl(0, 1, true);
+    REQUIRE(!created.has_error());
+    REQUIRE(fs::exists(f.db));
+}
+
+TEST_CASE("sqlite3_sequence - get_rw_hdl(false) does not recreate the database after out-of-range cleanup", "[sqlite3_sequence]")
+{
+    SeqHdlCreateFixture f;
+    create_node_1(f);
+
+    auto cleaned = f.seq->try_clean_dir_by_removing_out_of_range(2, MMINT_MAX);
+    REQUIRE(cleaned.has_value());
+    REQUIRE(cleaned.value() == 1);
+    REQUIRE(!fs::exists(f.db));
+
+    auto r = f.seq->get_rw_hdl(0, 1, false);
+    REQUIRE(r.has_error());
+    REQUIRE(!fs::exists(f.db));
+
+    // A rejected non-creating open must not poison the node cache: creating
+    // the database afterwards still has to work.
+    auto created = f.seq->get_rw_hdl(0, 1, true);
+    REQUIRE(!created.has_error());
+    REQUIRE(fs::exists(f.db));
+}
+
+TEST_CASE("sqlite3_sequence - get_rw_hdl(false) does not recreate the database after size-limit cleanup", "[sqlite3_sequence]")
+{
+    SeqHdlCreateFixture f;
+    create_node_1(f);
+
+    f.seq->set_max_kb(0);
+    auto cleaned = f.seq->try_clean_dir_to_limit();
+    REQUIRE(cleaned.has_value());
+    REQUIRE(cleaned.value() == 1);
+    REQUIRE(!fs::exists(f.db));
+
+    auto r = f.seq->get_rw_hdl(0, 1, false);
+    REQUIRE(r.has_error());
+    REQUIRE(!fs::exists(f.db));
+
+    auto created = f.seq->get_rw_hdl(0, 1, true);
+    REQUIRE(!created.has_error());
+    REQUIRE(fs::exists(f.db));
+}
+
+TEST_CASE("sqlite3_sequence - get_rw_hdl(false) does not recreate a database deleted externally", "[sqlite3_sequence]")
+{
+    SeqHdlCreateFixture f;
+    create_node_1(f);
+
+    // Drop the internal warm handle so Windows lets the file be removed.
+    f.seq->set_max_hdl_count(0);
+    auto evicted = f.seq->check_hdl_limit_and_clean();
+    REQUIRE(evicted.has_value());
+    REQUIRE(evicted.value() == 1);
+
+    std::error_code ec;
+    fs::remove(f.db, ec);
+    REQUIRE(!ec);
+    REQUIRE(!fs::exists(f.db));
+
+    auto r = f.seq->get_rw_hdl(0, 1, false);
+    REQUIRE(r.has_error());
+    REQUIRE(!fs::exists(f.db));
+
+    auto created = f.seq->get_rw_hdl(0, 1, true);
+    REQUIRE(!created.has_error());
+    REQUIRE(fs::exists(f.db));
+}

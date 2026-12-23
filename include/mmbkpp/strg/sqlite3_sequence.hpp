@@ -1405,6 +1405,19 @@ inline outcome::checked<sqlite3_hdl_sptr, mgpp::err>
             return outcome::success(node_info->s_rw_hdl_);
         }
     }
+
+    // A cached node info can outlive its database file (cleanup, external
+    // removal). Re-check the file when creation is forbidden instead of
+    // relying on SQLITE_OPEN_CREATE to silently recreate it.
+    if (!_create_if_not_exist) {
+        auto node_u8path = mm_to<memepp::native_string>(node_info->filepath__st());
+        std::error_code exists_ec;
+        bool file_exists = ghc::filesystem::exists(node_u8path, exists_ec);
+        if (exists_ec)
+            return outcome::failure(mgpp::into_err(exists_ec));
+        if (!file_exists)
+            return outcome::failure(mgpp::err{ MGEC__NOENT, "node not exists" });
+    }
     
     node_info->hdl_status_ = hdl_status_t::opening;
     node_locker.unlock();
@@ -1416,16 +1429,21 @@ inline outcome::checked<sqlite3_hdl_sptr, mgpp::err>
         create_flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX;
     }
     else {
-        create_flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX;
+        create_flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX;
+        if (_create_if_not_exist)
+            create_flags |= SQLITE_OPEN_CREATE;
     }
     auto node_u8path = filepath(_index, _node);
     auto hdl_ret = sqlite3_hdl::open_to_shared(node_u8path.data(), create_flags);
     if (!hdl_ret) {
+        std::error_code exists_ec;
+        bool file_missing = !ghc::filesystem::exists(
+            mm_to<memepp::native_string>(node_u8path), exists_ec) && !exists_ec;
         node_locker.lock();
         bool has_ex_hdl = (node_info->has_hdl_ref__st());
         node_info->hdl_status_ = hdl_status_t::unavailabled;
         node_locker.unlock();
-        if (has_create_node && !has_ex_hdl)
+        if ((has_create_node || file_missing) && !has_ex_hdl)
         {
             index_locker.lock();
             index_info->nodes_.erase(_node);
@@ -1780,6 +1798,14 @@ outcome::checked<sqlite3_sequence::count_t, mgpp::err>
                 if (ecode && !remove_err)
                     remove_err = ecode;
             }
+            if (!ecode)
+            {
+                index_locker.lock();
+                auto erase_it = index_info->nodes_.find(node_id);
+                if (erase_it != index_info->nodes_.end() && erase_it->second == node_info)
+                    index_info->nodes_.erase(erase_it);
+                index_locker.unlock();
+            }
             ++count;
         }
     }
@@ -1941,6 +1967,14 @@ outcome::checked<sqlite3_sequence::count_t, mgpp::err>
                 remove_sqlite_file(path.second, ecode);
                 if (ecode && !remove_err)
                     remove_err = ecode;
+            }
+            if (!ecode)
+            {
+                index_locker.lock();
+                auto erase_it = index_info->nodes_.find(path.first);
+                if (erase_it != index_info->nodes_.end() && erase_it->second == node_info)
+                    index_info->nodes_.erase(erase_it);
+                index_locker.unlock();
             }
             ++count;
         }
