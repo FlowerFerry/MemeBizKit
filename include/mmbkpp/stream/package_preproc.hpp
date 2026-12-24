@@ -112,12 +112,15 @@ namespace stream {
 
     private:
 
-        //! Parses one frame out of `_buf`.
+        //! Parses one frame out of `_buf`, continuing the prefix already held
+        //! in recv_curr_cache_.
         //! `*_offset` on return:
         //!   ok    - how many leading bytes of `_buf` were consumed;
-        //!   AGAIN - how many leading bytes of `_buf` can never start a frame
-        //!           (already counted in dropped_bytes_); 0 means `_buf` ends
-        //!           in a truncated head and the caller has to wait for more.
+        //!   AGAIN - how many leading bytes of `_buf` were consumed into the
+        //!           prefix or dropped as junk (junk is counted in
+        //!           dropped_bytes_); the rest of `_buf` was not touched;
+        //!   0     - with AGAIN: nothing could be consumed, `_buf` ends in a
+        //!           truncated head and the caller has to keep it for later.
         inline mgpp::err raw_input_part(
             const memepp::buffer_view& _buf, mgu_timestamp_t _now, mmint_t* _offset);
 
@@ -210,13 +213,14 @@ namespace stream {
 
             if (err.ok())
             {
-                if (offset > 0 && offset < rest.size())
+                if (offset < rest.size())
                     recv_wait_cache_.append(rest.data() + offset, rest.size() - offset);
                 return 0;
             }
 
-            // AGAIN: `offset` leading bytes of `rest` are junk (already counted);
-            // skip them and re-parse the tail without copying.
+            // AGAIN: the leading `offset` bytes of `rest` were consumed (moved
+            // into the prefix or dropped and counted); skip them and re-parse
+            // the tail without copying.
             if (offset > 0)
             {
                 pos += offset;
@@ -314,80 +318,145 @@ namespace stream {
             return 0;
         }
         else {
-            if (!head_match_.empty() && !head_matched_) 
+            // Bytes already collected for the current frame live in
+            // recv_curr_cache_; _buf carries the newly arrived bytes. Until the
+            // head is matched the two are one byte sequence: matching the
+            // cached prefix alone leaves a truncated head there forever.
+            // Bytes taken from _buf are reported through *_offset.
+            const auto n_data = _buf.data();
+            const mmint_t n_size = _buf.size();
+            mmint_t consumed = 0;
+
+            if (!head_match_.empty() && !head_matched_)
             {
-                mmint_t index = 0;
-                for (; index < recv_curr_cache_.size(); ++index)
+                const mmint_t p_size = recv_curr_cache_.size();
+                const mmint_t h_size = head_match_.size();
+                const mmint_t total = p_size + n_size;
+
+                auto byte_at = [&](mmint_t _i) -> unsigned char
                 {
-                    if (recv_curr_cache_.at(index) == head_match_.at(0))
+                    if (_i < p_size)
+                        return static_cast<unsigned char>(recv_curr_cache_.at(_i));
+                    return static_cast<unsigned char>(n_data[_i - p_size]);
+                };
+
+                mmint_t index = 0;
+                bool matched = false;
+                bool truncated = false;
+                for (; index < total; ++index)
+                {
+                    if (byte_at(index) != static_cast<unsigned char>(head_match_.at(0)))
+                        continue;
+
+                    if (index + h_size > total)
                     {
-                        if (index + head_match_.size() > recv_curr_cache_.size())
+                        truncated = true;
+                        break;
+                    }
+
+                    bool equal = true;
+                    for (mmint_t k = 0; k < h_size; ++k)
+                    {
+                        if (byte_at(index + k) != static_cast<unsigned char>(head_match_.at(k)))
                         {
-                            // The junk in front of the candidate lives inside the
-                            // prefix, so it is dropped here. `index` is an index
-                            // into recv_curr_cache_, not into the caller's buffer,
-                            // so *_offset stays 0: nothing there is junk.
-                            if (index > 0)
-                            {
-                                dropped_bytes_ += uint64_t(index);
-                                recv_curr_cache_.remove(0, index);
-                            }
-                            *_offset = 0;
-                            return MGEC__AGAIN;
-                        }
-                        else
-                        {
-                            if (memcmp(recv_curr_cache_.data() + index,
-                                head_match_.data(), head_match_.size()) == 0)
-                            {
-                                if (index > 0) {
-                                    recv_curr_cache_.remove(0, index);
-                                }
-                                break;
-                            }
+                            equal = false;
+                            break;
                         }
                     }
+                    if (equal)
+                    {
+                        matched = true;
+                        break;
+                    }
                 }
-                if (index == recv_curr_cache_.size())
+
+                if (!matched && !truncated)
                 {
-                    dropped_bytes_ += uint64_t(recv_curr_cache_.size());
+                    // No position left can start the head: all junk.
+                    dropped_bytes_ += uint64_t(p_size);
+                    dropped_bytes_ += uint64_t(n_size);
                     recv_curr_cache_.clear();
-                    *_offset = 0;
+                    *_offset = n_size;
                     return MGEC__AGAIN;
                 }
 
+                // Bytes in front of the accepted (or candidate) head are junk.
+                const mmint_t junk_p = (index < p_size) ? index : p_size;
+                const mmint_t junk_n = (index > p_size) ? (index - p_size) : 0;
+                if (junk_p > 0)
+                {
+                    dropped_bytes_ += uint64_t(junk_p);
+                    recv_curr_cache_.remove(0, junk_p);
+                }
+                if (junk_n > 0)
+                {
+                    dropped_bytes_ += uint64_t(junk_n);
+                    consumed = junk_n;
+                }
+
+                if (!matched)
+                {
+                    // Truncated candidate head: keep the bytes the new chunk
+                    // carries together with the prefix so a later call can
+                    // finish the match.
+                    const mmint_t take = n_size - consumed;
+                    if (take > 0)
+                    {
+                        recv_curr_cache_.append(n_data + consumed, take);
+                        consumed += take;
+                    }
+                    *_offset = consumed;
+                    if (!recv_wait_timer_.is_start())
+                        recv_wait_timer_.start_once(_now);
+                    return MGEC__AGAIN;
+                }
+
+                // Append the part of the head still in the new bytes; the
+                // prefix must end up starting with a complete head.
+                const mmint_t have = (index < p_size) ? (p_size - index) : 0;
+                const mmint_t need = h_size - have;
+                if (need > 0)
+                {
+                    recv_curr_cache_.append(n_data + consumed, need);
+                    consumed += need;
+                }
+                head_matched_ = true;
             }
+
+            const memepp::buffer_view wait{ n_data + consumed, n_size - consumed };
 
             mgpp::err err;
             size_t calc_len = 0;
-            err = calc_len_cb_(recv_curr_cache_, _buf, &calc_len, userdata_);
+            err = calc_len_cb_(recv_curr_cache_, wait, &calc_len, userdata_);
             if (err)
                 return err;
 
             if (calc_len > max_limit_package_size())
                 return MGEC__PROTO;
 
-            if (recv_curr_cache_.size() + _buf.size() < mmint_t(calc_len)) {
-                recv_curr_cache_.append(_buf);
-                *_offset = _buf.size();
+            if (recv_curr_cache_.size() + wait.size() < mmint_t(calc_len)) {
+                if (!wait.empty())
+                    recv_curr_cache_.append(wait);
+                *_offset = n_size;
                 if (!recv_wait_timer_.is_start())
                     recv_wait_timer_.start_once(_now);
                 return 0;
             }
 
             auto diff = mmint_t(calc_len) - recv_curr_cache_.size();
-            recv_curr_cache_.append(_buf.data(), diff);
+            if (diff > 0)
+                recv_curr_cache_.append(wait.data(), diff);
 
             err = chksum_succ_cb_(
                 memepp::buffer_view{ recv_curr_cache_.data(), mmint_t(calc_len) }, userdata_);
             if (err) {
-                *_offset = diff;
+                *_offset = consumed + diff;
                 return err;
             }
-                
+
             recv_cb_(recv_curr_cache_, this, userdata_);
             recv_curr_cache_.clear();
-            *_offset = diff;
+            *_offset = consumed + diff;
             if (recv_wait_timer_.is_start())
                 recv_wait_timer_.cancel();
             return 0;

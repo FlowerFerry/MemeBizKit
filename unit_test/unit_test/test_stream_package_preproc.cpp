@@ -1012,3 +1012,147 @@ TEST_CASE("package_preproc - modbus: byte at a time with a stray byte between re
     REQUIRE(mb_same(ctx.frames[0], r1));
     REQUIRE(mb_same(ctx.frames[1], r2));
 }
+
+// ---------------------------------------------------------------------------
+// R19: a multi-byte head that straddles two input calls must still complete
+// when min_limit_package_size is non-zero. A truncated head used to be parked
+// in recv_curr_cache_, and the head was then matched only against that cache,
+// so the frame (and every frame after it) was never delivered.
+// ---------------------------------------------------------------------------
+TEST_CASE("package_preproc - R19: split two-byte head with non-zero min_limit", "[package_preproc]")
+{
+    // The scenario from the R19 report: head "AB", frame length fixed to 6,
+    // calls "A", "B1234", "AB5678". min_limit 0 behaves; 2/3/6 used to stall.
+    const size_t mins[] = { 0, 2, 3, 6 };
+
+    for (size_t m : mins)
+    {
+        INFO("min_limit = " << m);
+        TestCtx ctx;
+        ctx.forced_len = 6;
+        auto pp = make_pp(ctx);
+        pp.set_min_limit_package_size(m);
+        pp.set_head_match(bv("AB", 2));
+
+        auto err = pp.raw_input(bv("A", 1), k_now);
+        REQUIRE(err.ok());
+        REQUIRE(ctx.received.empty());
+
+        err = pp.raw_input(bv("B1234", 5), k_now);
+        REQUIRE(err.ok());
+        REQUIRE(ctx.received.size() == 1);
+        REQUIRE(ctx.received[0] == "AB1234");
+
+        err = pp.raw_input(bv("AB5678", 6), k_now);
+        REQUIRE(err.ok());
+        REQUIRE(ctx.received.size() == 2);
+        REQUIRE(ctx.received[1] == "AB5678");
+
+        // a later frame must still be parsed, not lost behind the stall
+        err = pp.raw_input(bv("AB9999", 6), k_now);
+        REQUIRE(err.ok());
+        REQUIRE(ctx.received.size() == 3);
+        REQUIRE(ctx.received[2] == "AB9999");
+        REQUIRE(pp.dropped_bytes() == 0);
+    }
+}
+
+TEST_CASE("package_preproc - R19: multi-byte heads split at every offset with non-zero min_limit", "[package_preproc]")
+{
+    struct SplitCase { std::string head; std::string f1; std::string f2; };
+    const SplitCase cases[] = {
+        { "AB",  "AB1234", "AB5678" },
+        { "XYZ", "XYZabc", "XYZdef" },
+    };
+
+    for (const auto& c : cases)
+    {
+        const std::string stream = c.f1 + c.f2;
+        for (size_t m = 0; m <= 6; ++m)
+        {
+            for (size_t cut = 0; cut <= stream.size(); ++cut)
+            {
+                INFO("head = " << c.head << ", min_limit = " << m << ", cut = " << cut);
+                TestCtx ctx;
+                ctx.forced_len = 6;
+                auto pp = make_pp(ctx);
+                pp.set_min_limit_package_size(m);
+                pp.set_head_match(bv(c.head.data(), mmint_t(c.head.size())));
+
+                if (cut > 0)
+                    REQUIRE(pp.raw_input(bv(stream.data(), mmint_t(cut)), k_now).ok());
+                if (cut < stream.size())
+                    REQUIRE(pp.raw_input(bv(stream.data() + cut,
+                                             mmint_t(stream.size() - cut)), k_now).ok());
+                for (int i = 0; i < 4; ++i)
+                    (void)pp.poll(k_now);
+
+                REQUIRE(ctx.received.size() == 2);
+                REQUIRE(ctx.received[0] == c.f1);
+                REQUIRE(ctx.received[1] == c.f2);
+                REQUIRE(pp.dropped_bytes() == 0);
+            }
+        }
+    }
+}
+
+TEST_CASE("package_preproc - R19: multi-byte head fed one byte at a time with non-zero min_limit", "[package_preproc]")
+{
+    struct FeedCase { std::string head; std::string f1; std::string f2; };
+    const FeedCase cases[] = {
+        { "AB",  "AB1234", "AB5678" },
+        { "XYZ", "XYZabc", "XYZdef" },
+    };
+
+    for (const auto& c : cases)
+    {
+        const std::string stream = c.f1 + c.f2;
+        for (size_t m = 0; m <= 6; ++m)
+        {
+            INFO("head = " << c.head << ", min_limit = " << m);
+            TestCtx ctx;
+            ctx.forced_len = 6;
+            auto pp = make_pp(ctx);
+            pp.set_min_limit_package_size(m);
+            pp.set_head_match(bv(c.head.data(), mmint_t(c.head.size())));
+
+            for (size_t i = 0; i < stream.size(); ++i)
+            {
+                REQUIRE(pp.raw_input(bv(stream.data() + i, 1), k_now).ok());
+                (void)pp.poll(k_now);
+            }
+
+            REQUIRE(ctx.received.size() == 2);
+            REQUIRE(ctx.received[0] == c.f1);
+            REQUIRE(ctx.received[1] == c.f2);
+            REQUIRE(pp.dropped_bytes() == 0);
+        }
+    }
+}
+
+TEST_CASE("package_preproc - R19: junk before a split head is counted with non-zero min_limit", "[package_preproc]")
+{
+    const size_t mins[] = { 0, 2, 3, 6 };
+
+    for (size_t m : mins)
+    {
+        INFO("min_limit = " << m);
+        TestCtx ctx;
+        ctx.forced_len = 6;
+        auto pp = make_pp(ctx);
+        pp.set_min_limit_package_size(m);
+        pp.set_head_match(bv("AB", 2));
+
+        // call 1: one junk byte and the first head byte
+        // call 2: the rest of the head and the payload
+        const std::string stream = std::string("Z") + "AB1234";
+        REQUIRE(pp.raw_input(bv(stream.data(), 2), k_now).ok());
+        REQUIRE(pp.raw_input(bv(stream.data() + 2, mmint_t(stream.size() - 2)), k_now).ok());
+        for (int i = 0; i < 4; ++i)
+            (void)pp.poll(k_now);
+
+        REQUIRE(ctx.received.size() == 1);
+        REQUIRE(ctx.received[0] == "AB1234");
+        REQUIRE(pp.dropped_bytes() == 1);
+    }
+}
