@@ -145,6 +145,7 @@ namespace mmbkpp::app {
         bool file_open_;
         uint32_t max_file_size_;
         memepp::string filepath_;
+        memepp::string active_filepath_;
         std::string last_content_;
         std::shared_ptr<object_t>  curr_object_;
         std::unordered_map<memepp::string_view, std::shared_ptr<change_cb>> change_callbacks_;
@@ -290,12 +291,18 @@ namespace mmbkpp::app {
             // replaces it (inotify watches the inode, not the path).
             const std::string watch_dir = txtfile_monitor_detail::watch_dir_of(path);
 #ifdef MMBKPP_WRAP_UVW_3_0_DISABLED
-            fs_ev_->start(watch_dir, uvw::FsEventHandle::Event::STAT);
+            const int watch_rc = fs_ev_->start(watch_dir, uvw::FsEventHandle::Event::STAT);
 #else
-            fs_ev_->start(watch_dir, uvw::fs_event_handle::event_flags::STAT);
+            const int watch_rc = fs_ev_->start(watch_dir, uvw::fs_event_handle::event_flags::STAT);
 #endif
+            if (watch_rc != 0) {
+                // Registration failed (for example ENOENT for a missing parent
+                // directory). Reuse the cleanup path below and report failure.
+                throw watch_rc;
+            }
 
             locker.lock();
+            active_filepath_ = filepath;
             if (internal_loop_) {
                 thread_ = std::thread([this]() 
                 {
@@ -339,6 +346,10 @@ namespace mmbkpp::app {
             }
             loop_ = nullptr;
             internal_loop_ = false;
+            active_filepath_.reset();
+            pending_filepath_.reset();
+            pending_reload_ = false;
+            file_open_ = false;
             return -1;
         }
 
@@ -430,42 +441,59 @@ namespace mmbkpp::app {
                 return;
             path = pending_filepath_;
             pending_filepath_.reset();
-            // The new file is parsed once regardless of its content.
-            last_content_.clear();
         }
 
-        // Retire the old watch and any read still in flight. This callback owns
-        // the loop thread, which is the thread these handles belong to.
+        __check_exist_and_create(path);
+
+        auto native = mm_to<std::string>(path);
+        const std::string watch_dir = txtfile_monitor_detail::watch_dir_of(native);
+
+        // Register the new watch before retiring the old one: when the switch
+        // target cannot be watched the previous file must stay monitored.
+        auto new_ev = loop_->resource<uvw::FsEventHandle>();
+        new_ev->on<uvw::FsEventEvent>([this](const uvw::FsEventEvent& _ev, uvw::FsEventHandle& _h)
+        {
+            __on_fs_event(_ev, _h);
+        });
+        new_ev->on<uvw::ErrorEvent>([this](const uvw::ErrorEvent&, uvw::FsEventHandle&)
+        {
+        });
+
+#ifdef MMBKPP_WRAP_UVW_3_0_DISABLED
+        const int watch_rc = new_ev->start(watch_dir, uvw::FsEventHandle::Event::STAT);
+#else
+        const int watch_rc = new_ev->start(watch_dir, uvw::fs_event_handle::event_flags::STAT);
+#endif
+        if (watch_rc != 0) {
+            new_ev->stop();
+            new_ev->close();
+            // Restore the path state so the event filter still matches the
+            // previously watched file (unless a newer switch is already pending).
+            std::lock_guard<std::mutex> locker(mutex_);
+            if (filepath_ == path)
+                filepath_ = active_filepath_;
+            return;
+        }
+
+        // Success: retire the old watch and any read still in flight. This
+        // callback owns the loop thread, which is the thread these handles belong to.
         if (fs_ev_ != nullptr) {
             fs_ev_->stop();
             fs_ev_->close();
-            fs_ev_.reset();
         }
+        fs_ev_ = new_ev;
         if (file_ != nullptr) {
             file_->close();
             file_.reset();
         }
         pending_reload_ = false;
         file_open_ = false;
-
-        __check_exist_and_create(path);
-
-        auto native = mm_to<std::string>(path);
-        fs_ev_ = loop_->resource<uvw::FsEventHandle>();
-        fs_ev_->on<uvw::FsEventEvent>([this](const uvw::FsEventEvent& _ev, uvw::FsEventHandle& _h)
         {
-            __on_fs_event(_ev, _h);
-        });
-        fs_ev_->on<uvw::ErrorEvent>([this](const uvw::ErrorEvent&, uvw::FsEventHandle&)
-        {
-        });
-
-        const std::string watch_dir = txtfile_monitor_detail::watch_dir_of(native);
-#ifdef MMBKPP_WRAP_UVW_3_0_DISABLED
-        fs_ev_->start(watch_dir, uvw::FsEventHandle::Event::STAT);
-#else
-        fs_ev_->start(watch_dir, uvw::fs_event_handle::event_flags::STAT);
-#endif
+            std::lock_guard<std::mutex> locker(mutex_);
+            active_filepath_ = path;
+            // The new file is parsed once regardless of its content.
+            last_content_.clear();
+        }
 
         // The previous object belongs to the previous file, so parse the new
         // one now instead of leaving stale data behind until its first change.
@@ -505,6 +533,7 @@ namespace mmbkpp::app {
         pending_reload_ = false;
         file_open_ = false;
         last_content_.clear();
+        active_filepath_.reset();
 
         // The loop reference is released only after the handles were closed.
         // For an internal loop the owner thread is still inside run(); the

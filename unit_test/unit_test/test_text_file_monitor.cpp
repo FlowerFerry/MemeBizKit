@@ -721,3 +721,146 @@ TEST_CASE("txtfile_monitor - changes to a sibling file in the same directory are
 
     REQUIRE(count == 0);
 }
+
+// ---------------------------------------------------------------------------
+// R18: a failed watch registration must not be reported as a successful start
+// ---------------------------------------------------------------------------
+
+TEST_CASE("txtfile_monitor - start() fails when the watched directory does not exist", "[txtfile_monitor]")
+{
+    MonitorTempDir tmp;
+    auto missing_parent = tmp.path / "missing_parent";
+    auto filepath = missing_parent / "watch.txt";
+
+    Monitor m;
+    m.set_filepath(to_mm(filepath));
+    m.set_parse_callback([](const memepp::string_view& data, std::shared_ptr<MonitorDoc>& doc) -> int {
+        doc->content.assign(data.data(), data.size());
+        return 1;
+    });
+
+    std::atomic<int> change_count{ 0 };
+    std::string last_content;
+    std::mutex content_mutex;
+    m.set_change_callback("r18_start", [&](const std::shared_ptr<MonitorDoc>& doc) {
+        std::lock_guard<std::mutex> lk(content_mutex);
+        last_content = doc->content;
+        ++change_count;
+    });
+
+    // uv_fs_event_start() fails with ENOENT for a missing parent directory.
+    const int rc_bad = m.start();
+
+    std::error_code ec;
+    ghc::filesystem::create_directories(missing_parent, ec);
+    REQUIRE_FALSE(ec);
+    {
+        std::ofstream ofs(filepath.native(), std::ios::binary | std::ios::trunc);
+        ofs << "value=after-create";
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(400));
+    const int callbacks_after_bad_start = change_count.load();
+
+    const int rc_stop_after_bad_start = m.stop();
+
+    // Once the path is valid the monitor must be startable again.
+    const int rc_restart = m.start();
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    {
+        std::ofstream ofs(filepath.native(), std::ios::binary | std::ios::trunc);
+        ofs << "value=after-write";
+    }
+    int waited = 0;
+    while (change_count.load() == callbacks_after_bad_start && waited < 2000) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        waited += 20;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    const int total_callbacks = change_count.load();
+    m.stop();
+
+    REQUIRE(rc_bad == -1);
+    REQUIRE(callbacks_after_bad_start == 0);
+    REQUIRE(rc_stop_after_bad_start == -1);
+    REQUIRE(rc_restart == 0);
+    REQUIRE(total_callbacks >= 1);
+}
+
+TEST_CASE("txtfile_monitor - a failed set_filepath() keeps the previous watch alive", "[txtfile_monitor]")
+{
+    MonitorTempDir tmp;
+    auto filepath = tmp.path / "watched.txt";
+    auto missing_parent = tmp.path / "missing_parent";
+    auto bad_filepath = missing_parent / "other.txt";
+
+    {
+        std::ofstream ofs(filepath.native(), std::ios::binary);
+        ofs << "value=initial";
+    }
+
+    Monitor m;
+    m.set_filepath(to_mm(filepath));
+    m.set_parse_callback([](const memepp::string_view& data, std::shared_ptr<MonitorDoc>& doc) -> int {
+        doc->content.assign(data.data(), data.size());
+        return 1;
+    });
+
+    std::atomic<int> change_count{ 0 };
+    std::string last_content;
+    std::mutex content_mutex;
+    m.set_change_callback("r18_switch", [&](const std::shared_ptr<MonitorDoc>& doc) {
+        std::lock_guard<std::mutex> lk(content_mutex);
+        last_content = doc->content;
+        ++change_count;
+    });
+
+    auto latest_is = [&](const std::string& want) {
+        std::lock_guard<std::mutex> lk(content_mutex);
+        return last_content == want;
+    };
+    auto wait_latest = [&](const std::string& want) {
+        int waited = 0;
+        while (!latest_is(want) && waited < 2000) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            waited += 20;
+        }
+        return latest_is(want);
+    };
+
+    REQUIRE(m.start() == 0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+
+    {
+        std::ofstream ofs(filepath.native(), std::ios::binary | std::ios::trunc);
+        ofs << "value=step1";
+    }
+    REQUIRE(wait_latest("value=step1"));
+
+    // Switching to a path whose parent directory does not exist must fail
+    // without losing the watch on the previous file.
+    m.set_filepath(to_mm(bad_filepath));
+    std::this_thread::sleep_for(std::chrono::milliseconds(400));
+
+    {
+        std::ofstream ofs(filepath.native(), std::ios::binary | std::ios::trunc);
+        ofs << "value=step2";
+    }
+    const bool kept_previous_watch = wait_latest("value=step2");
+
+    // Switching back to a valid path must re-hook and parse the file again.
+    m.set_filepath(to_mm(filepath));
+    std::this_thread::sleep_for(std::chrono::milliseconds(400));
+    {
+        std::ofstream ofs(filepath.native(), std::ios::binary | std::ios::trunc);
+        ofs << "value=step3";
+    }
+    const bool recovered = wait_latest("value=step3");
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    const int total = change_count.load();
+    m.stop();
+
+    REQUIRE(total >= 1);
+    REQUIRE(kept_previous_watch);
+    REQUIRE(recovered);
+}
