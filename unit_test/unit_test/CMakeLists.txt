@@ -363,3 +363,51 @@ add_custom_command(
 # Register the suite with CTest, otherwise "ctest" only sees the placeholder
 # test that the MemeString dependency adds when its own tests are disabled.
 add_test(NAME unit_test COMMAND unit_test)
+
+# R11 read-transaction lifetime regression: this translation unit instantiates
+# the mapper with test-local abort instrumentation, so keep it in its own
+# executable (the regular unit_test binary has the uninstrumented
+# instantiations, and inline symbols would be folded together).
+add_executable(test_lmdb_id_mapper_read_lifetime
+    main.cpp
+    test_lmdb_id_mapper_read_lifetime.cpp
+)
+target_compile_features(test_lmdb_id_mapper_read_lifetime PRIVATE cxx_std_17)
+target_compile_definitions(test_lmdb_id_mapper_read_lifetime PRIVATE
+    FMT_HEADER_ONLY
+    UVW_AS_LIB
+    MMBKPP_LMDB_TEST_FAULTS
+)
+if(MSVC)
+    target_compile_options(test_lmdb_id_mapper_read_lifetime PRIVATE /utf-8)
+endif()
+
+target_include_directories(test_lmdb_id_mapper_read_lifetime PRIVATE
+    ${catch2_SOURCE_DIR}/single_include
+    ${memestring_SOURCE_DIR}/include
+    ${memeutils_SOURCE_DIR}/include
+    ${quickcpplib_SOURCE_DIR}/include
+    ${outcome_SOURCE_DIR}/include
+    ${ghcfilesystem_SOURCE_DIR}/include
+    ${fmt_SOURCE_DIR}/include
+    ${libuv_SOURCE_DIR}/include
+    ${uvw_SOURCE_DIR}/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../include
+)
+target_link_libraries(test_lmdb_id_mapper_read_lifetime PRIVATE
+    ${MEMESTRING_PROJECT_NAME}
+    uvw_impl
+    sqlite3_amalg
+    lmdb_amalg
+)
+set_target_properties(test_lmdb_id_mapper_read_lifetime PROPERTIES
+    BUILD_WITH_INSTALL_RPATH TRUE
+    INSTALL_RPATH "$ORIGIN"
+)
+add_custom_command(
+    TARGET test_lmdb_id_mapper_read_lifetime POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        $<TARGET_FILE:${MEMESTRING_PROJECT_NAME}>
+        $<TARGET_FILE_DIR:test_lmdb_id_mapper_read_lifetime>
+)
+add_test(NAME test_lmdb_id_mapper_read_lifetime COMMAND test_lmdb_id_mapper_read_lifetime)

@@ -151,23 +151,25 @@ inline std::tuple<memepp::string, mgpp::err> lmdb_based_id_mapper<_NumTy>::get_i
         key_buf[i] = (_id >> (i * 8)) & 0xff;
     }
     ::MDB_val key = { sizeof(_id), key_buf };
-    ::MDB_val val = { 0, nullptr };
+    memepp::string str_id;
 
     err = env->do_read(
-        [&env, &key, &val](::MDB_env* _env, ::MDB_txn* _txn, ::MDB_dbi _dbi) -> mgpp::err 
+        [&key, &str_id](::MDB_env* _env, ::MDB_txn* _txn, ::MDB_dbi _dbi) -> mgpp::err 
         {
+            ::MDB_val val = { 0, nullptr };
             int ec = ::mdb_get(_txn, _dbi, &key, &val);
             if (MEGO_SYMBOL__UNLIKELY(ec != 0)) {
                 return mgpp::err{ MGEC__ERR, 
                     "failed to get lmdb value for lmdb_based_id_mapper" };
             }
+            str_id = memepp::string{ static_cast<const char*>(val.mv_data), mmint_t(val.mv_size) };
             return mgpp::err::make_ok();
         });
     if (MEGO_SYMBOL__UNLIKELY(!!err)) {
         return std::make_tuple(memepp::string{}, err);
     }
 
-    return std::make_tuple(memepp::string{ (const char*)val.mv_data, mmint_t(val.mv_size) }, mgpp::err::make_ok());
+    return std::make_tuple(std::move(str_id), mgpp::err::make_ok());
 }
 
 template <typename _NumTy>
@@ -182,29 +184,22 @@ inline std::tuple<typename lmdb_based_id_mapper<_NumTy>::num_t, mgpp::err>
     }
 
     ::MDB_val key = { static_cast<size_t>(_id.size()), (void*)_id.data()};
-    ::MDB_val val = { 0, nullptr };
 
+    num_t num_id = 0;
     err = env->do_read(
-        [&env, &key, &val](::MDB_env* _env, ::MDB_txn* _txn, ::MDB_dbi _dbi) -> mgpp::err 
+        [&key, &num_id](::MDB_env* _env, ::MDB_txn* _txn, ::MDB_dbi _dbi) -> mgpp::err 
         {
+            ::MDB_val val = { 0, nullptr };
             int ec = ::mdb_get(_txn, _dbi, &key, &val);
             if (MEGO_SYMBOL__UNLIKELY(ec != 0)) {
                 return mgpp::err{ MGEC__ERR, 
                     "failed to get lmdb value for lmdb_based_id_mapper" };
             }
+            num_id = lmdb_based_id_mapper<_NumTy>::__decode_num(val.mv_data, val.mv_size);
             return mgpp::err::make_ok();
         });
     if (MEGO_SYMBOL__UNLIKELY(!!err)) {
         return std::make_tuple(num_t(-1), err);
-    }
-
-    // Take the stored little-endian integer and convert it to num_t.
-    // Shorter values are zero-extended, longer values keep their low bytes.
-    num_t num_id = 0;
-    const uint8_t* value_bytes = static_cast<const uint8_t*>(val.mv_data);
-    const size_t value_size = val.mv_size < sizeof(num_id) ? val.mv_size : sizeof(num_id);
-    for (size_t i = 0; i < value_size; ++i) {
-        num_id |= static_cast<num_t>(value_bytes[i]) << (i * 8);
     }
 
     return std::make_tuple(num_id, mgpp::err::make_ok());

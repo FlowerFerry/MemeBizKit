@@ -612,6 +612,122 @@ TEST_CASE("lmdb_based_id_mapper - mismatched remove is refused and preserves bot
     REQUIRE(count_table_entries(dir, "numstr") == 2);
 }
 
+TEST_CASE("lmdb_based_id_mapper - continuous read and write keeps both directions", "[lmdb_based_id_mapper]")
+{
+    auto dir = make_temp_dir("rw_continuous");
+    temp_dir_guard dir_guard{ dir };
+
+    mmbkpp::app::lmdb_based_id_mapper<uint32_t> mapper;
+    mapper.set_dir_path(memepp::string_view{ dir.string().c_str(), static_cast<memepp::string_view::size_type>(dir.string().size()) });
+
+    std::vector<std::pair<std::string, uint32_t>> live;
+    for (int i = 0; i < 24; ++i) {
+        std::string s = "rw-" + std::to_string(i);
+        auto [num, err] = mapper.insert_id(id_bv(s.c_str()));
+        REQUIRE(err.ok());
+        live.emplace_back(s, num);
+
+        auto [by_str, e1] = mapper.get_id(id_bv(s.c_str()));
+        REQUIRE(e1.ok());
+        REQUIRE(by_str == num);
+        auto [by_num, e2] = mapper.get_id(num);
+        REQUIRE(e2.ok());
+        REQUIRE(by_num == s.c_str());
+
+        if (i % 3 == 0) {
+            auto victim = live.front();
+            live.erase(live.begin());
+            REQUIRE(mapper.remove_id(id_bv(victim.first.c_str()), victim.second).ok());
+
+            auto [gone_by_str, e3] = mapper.get_id(id_bv(victim.first.c_str()));
+            REQUIRE(!e3.ok());
+            auto [gone_by_num, e4] = mapper.get_id(victim.second);
+            REQUIRE(!e4.ok());
+        }
+    }
+
+    for (const auto& entry : live) {
+        auto [by_str, e1] = mapper.get_id(id_bv(entry.first.c_str()));
+        REQUIRE(e1.ok());
+        REQUIRE(by_str == entry.second);
+        auto [by_num, e2] = mapper.get_id(entry.second);
+        REQUIRE(e2.ok());
+        REQUIRE(by_num == entry.first.c_str());
+    }
+}
+
+TEST_CASE("lmdb_based_id_mapper - remove then reinsert keeps both directions", "[lmdb_based_id_mapper]")
+{
+    auto dir = make_temp_dir("remove_reinsert_bidir");
+    temp_dir_guard dir_guard{ dir };
+
+    mmbkpp::app::lmdb_based_id_mapper<uint32_t> mapper;
+    mapper.set_dir_path(memepp::string_view{ dir.string().c_str(), static_cast<memepp::string_view::size_type>(dir.string().size()) });
+
+    auto [first, e1] = mapper.insert_id(id_bv("reinsert-A"));
+    REQUIRE(e1.ok());
+
+    auto [first_num, e2] = mapper.get_id(id_bv("reinsert-A"));
+    REQUIRE(e2.ok());
+    REQUIRE(first_num == first);
+    auto [first_str, e3] = mapper.get_id(first);
+    REQUIRE(e3.ok());
+    REQUIRE(first_str == "reinsert-A");
+
+    REQUIRE(mapper.remove_id(id_bv("reinsert-A")).ok());
+    auto [gone_num, e4] = mapper.get_id(id_bv("reinsert-A"));
+    REQUIRE(!e4.ok());
+    auto [gone_str, e5] = mapper.get_id(first);
+    REQUIRE(!e5.ok());
+
+    auto [second, e6] = mapper.insert_id(id_bv("reinsert-A"));
+    REQUIRE(e6.ok());
+    REQUIRE(second != first);
+
+    auto [second_num, e7] = mapper.get_id(id_bv("reinsert-A"));
+    REQUIRE(e7.ok());
+    REQUIRE(second_num == second);
+    auto [second_str, e8] = mapper.get_id(second);
+    REQUIRE(e8.ok());
+    REQUIRE(second_str == "reinsert-A");
+
+    auto [old_num, e9] = mapper.get_id(first);
+    REQUIRE(!e9.ok());
+}
+
+TEST_CASE("lmdb_based_id_mapper - reopen keeps both directions", "[lmdb_based_id_mapper]")
+{
+    auto dir = make_temp_dir("reopen_bidir");
+    temp_dir_guard dir_guard{ dir };
+
+    {
+        mmbkpp::app::lmdb_based_id_mapper<uint32_t> mapper;
+        mapper.set_dir_path(memepp::string_view{ dir.string().c_str(), static_cast<memepp::string_view::size_type>(dir.string().size()) });
+
+        REQUIRE(mapper.insert_id(id_bv("A"), 11).ok());
+        REQUIRE(mapper.insert_id(id_bv("B"), 22).ok());
+    }
+
+    {
+        mmbkpp::app::lmdb_based_id_mapper<uint32_t> mapper;
+        mapper.set_dir_path(memepp::string_view{ dir.string().c_str(), static_cast<memepp::string_view::size_type>(dir.string().size()) });
+
+        auto [num_a, e1] = mapper.get_id(id_bv("A"));
+        REQUIRE(e1.ok());
+        REQUIRE(num_a == 11);
+        auto [str_11, e2] = mapper.get_id(static_cast<uint32_t>(11));
+        REQUIRE(e2.ok());
+        REQUIRE(str_11 == "A");
+
+        auto [num_b, e3] = mapper.get_id(id_bv("B"));
+        REQUIRE(e3.ok());
+        REQUIRE(num_b == 22);
+        auto [str_22, e4] = mapper.get_id(static_cast<uint32_t>(22));
+        REQUIRE(e4.ok());
+        REQUIRE(str_22 == "B");
+    }
+}
+
 TEST_CASE("lmdb_based_id_mapper - duplicate insert returns the stored num", "[lmdb_based_id_mapper]")
 {
     auto dir = make_temp_dir("dup_str");
