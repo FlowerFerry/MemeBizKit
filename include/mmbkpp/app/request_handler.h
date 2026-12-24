@@ -298,24 +298,44 @@ private:
             return { MGEC__INVAL };
         }
 
+        // Register the request and arm its timer before entering the callback:
+        // the callback may complete the request synchronously through
+        // response_success() / response_failure(), which look the id up in
+        // req_wait_map_.
+        _locker.lock();
+        req_wait_map_[req->id] = req;
+        _locker.unlock();
+
         auto ts = mgu_timestamp_get();
         req->timer.start_once(ts);
 
         auto err = req_cb(req->id, req->retry ? retry_state_t::retry : retry_state_t::first, req->obj);
-        if (err) {
-            req->timer.cancel();
-            _locker.lock();
-            auto resp_cb = response_cb_;
-            _locker.unlock();
-            if (resp_cb)
-                return resp_cb(req->id, req->obj, nullptr, err);
 
-            return err;
-        }
-        
+        // Re-check after the callback: a synchronous response already removed
+        // the entry (or response_failure() put the request back into the queue
+        // for a retry), so it must not be registered or notified a second time.
         _locker.lock();
-        req_wait_map_[req->id] = req;
-        return {};
+        auto it = req_wait_map_.find(req->id);
+        const bool still_waiting = (it != req_wait_map_.end() && it->second == req);
+        if (!still_waiting) {
+            _locker.unlock();
+            return {};
+        }
+
+        if (!err) {
+            _locker.unlock();
+            return {};
+        }
+
+        req_wait_map_.erase(it);
+        auto resp_cb = response_cb_;
+        _locker.unlock();
+
+        req->timer.cancel();
+        if (resp_cb)
+            return resp_cb(req->id, req->obj, nullptr, err);
+
+        return err;
     }
 
     struct request_t

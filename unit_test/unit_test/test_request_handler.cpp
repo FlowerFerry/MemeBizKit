@@ -6,6 +6,7 @@
 
 #include <string>
 #include <tuple>
+#include <vector>
 
 // 使用默认 null_mutex（单线程测试）
 using Hdlr = mmbkpp::app::request_handler<std::string, std::string>;
@@ -332,4 +333,231 @@ TEST_CASE("request_handler - interleaved success and failure", "[request_handler
 
     REQUIRE(success_map[id1] == true);
     REQUIRE(success_map[id2] == false);
+}
+
+// ============================================================================
+// R21: response_success()/response_failure() called from inside request_cb
+// ============================================================================
+
+TEST_CASE("request_handler - R21: response_success inside request_cb completes the request", "[request_handler]")
+{
+    Hdlr h;
+    h.set_timeout(1000);
+    h.set_max_retry(0);
+
+    int req_cb_calls = 0;
+    mgpp::err inline_err;
+    int resp_cb_calls = 0;
+    bool resp_has_ptr = false;
+    std::string resp_value;
+    mgpp::err resp_err;
+
+    h.set_request_cb([&](Hdlr::request_id_t id, Hdlr::retry_state_t, const std::string&) -> mgpp::err {
+        ++req_cb_calls;
+        inline_err = h.response_success(id, std::string("sync-response"));
+        return {};
+    });
+    h.set_response_cb([&](Hdlr::request_id_t, const std::string&, const std::string* resp, const mgpp::err& err) -> mgpp::err {
+        ++resp_cb_calls;
+        resp_has_ptr = (resp != nullptr);
+        if (resp)
+            resp_value = *resp;
+        resp_err = err;
+        return {};
+    });
+
+    const auto t0 = mgu_timestamp_get();
+    auto [id, e] = h.enqueue(std::string("r1"));
+    REQUIRE(e.ok());
+    REQUIRE(id != 0);
+
+    auto perr = h.poll(t0);
+    REQUIRE(perr.ok());
+    REQUIRE(req_cb_calls == 1);
+    REQUIRE(inline_err.ok());
+    REQUIRE(resp_cb_calls == 1);
+    REQUIRE(resp_has_ptr);
+    REQUIRE(resp_value == "sync-response");
+    REQUIRE(resp_err.ok());
+
+    // the request is already complete: no retry, no timeout, no second callback
+    perr = h.poll(t0 + 5000);
+    REQUIRE(perr.ok());
+    REQUIRE(req_cb_calls == 1);
+    REQUIRE(resp_cb_calls == 1);
+}
+
+TEST_CASE("request_handler - R21: response_failure inside request_cb completes the request", "[request_handler]")
+{
+    Hdlr h;
+    h.set_timeout(1000);
+    h.set_max_retry(0);
+
+    int req_cb_calls = 0;
+    mgpp::err inline_err;
+    int resp_cb_calls = 0;
+    bool resp_has_ptr = true;
+    mgpp::err resp_err;
+
+    h.set_request_cb([&](Hdlr::request_id_t id, Hdlr::retry_state_t, const std::string&) -> mgpp::err {
+        ++req_cb_calls;
+        inline_err = h.response_failure(id, mgpp::err{ MGEC__ERR });
+        return {};
+    });
+    h.set_response_cb([&](Hdlr::request_id_t, const std::string&, const std::string* resp, const mgpp::err& err) -> mgpp::err {
+        ++resp_cb_calls;
+        resp_has_ptr = (resp != nullptr);
+        resp_err = err;
+        return {};
+    });
+
+    const auto t0 = mgu_timestamp_get();
+    auto [id, e] = h.enqueue(std::string("r1"));
+    REQUIRE(e.ok());
+    REQUIRE(id != 0);
+
+    auto perr = h.poll(t0);
+    REQUIRE(perr.ok());
+    REQUIRE(req_cb_calls == 1);
+    REQUIRE(inline_err.ok());
+    REQUIRE(resp_cb_calls == 1);
+    REQUIRE_FALSE(resp_has_ptr);
+    REQUIRE(resp_err.code() == MGEC__ERR);
+
+    // max_retry is 0: the failure is final, nothing times out later
+    perr = h.poll(t0 + 5000);
+    REQUIRE(perr.ok());
+    REQUIRE(req_cb_calls == 1);
+    REQUIRE(resp_cb_calls == 1);
+}
+
+TEST_CASE("request_handler - R21: normal asynchronous completion is unchanged", "[request_handler]")
+{
+    Hdlr h;
+    h.set_timeout(1000);
+
+    int req_cb_calls = 0;
+    int resp_cb_calls = 0;
+    std::string resp_value;
+    mgpp::err resp_err;
+
+    h.set_request_cb([&](Hdlr::request_id_t, Hdlr::retry_state_t, const std::string&) -> mgpp::err {
+        ++req_cb_calls;
+        return {};
+    });
+    h.set_response_cb([&](Hdlr::request_id_t, const std::string&, const std::string* resp, const mgpp::err& err) -> mgpp::err {
+        ++resp_cb_calls;
+        if (resp)
+            resp_value = *resp;
+        resp_err = err;
+        return {};
+    });
+
+    const auto t0 = mgu_timestamp_get();
+    auto [id, e] = h.enqueue(std::string("r1"));
+    REQUIRE(e.ok());
+
+    REQUIRE(h.poll(t0).ok());
+    REQUIRE(req_cb_calls == 1);
+    REQUIRE(resp_cb_calls == 0);
+
+    auto r = h.response_success(id, std::string("async-response"));
+    REQUIRE(r.ok());
+    REQUIRE(resp_cb_calls == 1);
+    REQUIRE(resp_value == "async-response");
+    REQUIRE(resp_err.ok());
+
+    REQUIRE(h.poll(t0 + 5000).ok());
+    REQUIRE(resp_cb_calls == 1);
+}
+
+TEST_CASE("request_handler - R21: request_cb returning error reports once and does not time out", "[request_handler]")
+{
+    Hdlr h;
+    h.set_timeout(1000);
+
+    int req_cb_calls = 0;
+    int resp_cb_calls = 0;
+    mgpp::err resp_err;
+
+    h.set_request_cb([&](Hdlr::request_id_t, Hdlr::retry_state_t, const std::string&) -> mgpp::err {
+        ++req_cb_calls;
+        return mgpp::err{ MGEC__ERR };
+    });
+    h.set_response_cb([&](Hdlr::request_id_t, const std::string&, const std::string* resp, const mgpp::err& err) -> mgpp::err {
+        ++resp_cb_calls;
+        REQUIRE(resp == nullptr);
+        resp_err = err;
+        return {};
+    });
+
+    const auto t0 = mgu_timestamp_get();
+    auto [id, e] = h.enqueue(std::string("r1"));
+    REQUIRE(e.ok());
+
+    REQUIRE(h.poll(t0).ok());
+    REQUIRE(req_cb_calls == 1);
+    REQUIRE(resp_cb_calls == 1);
+    REQUIRE(resp_err.code() == MGEC__ERR);
+
+    // the request never entered the wait map: no timeout notification follows
+    REQUIRE(h.poll(t0 + 5000).ok());
+    REQUIRE(req_cb_calls == 1);
+    REQUIRE(resp_cb_calls == 1);
+}
+
+TEST_CASE("request_handler - R21: synchronous completion releases the serial queue", "[request_handler]")
+{
+    Hdlr h;
+    h.set_serialize_flag(true);
+    h.set_timeout(1000);
+    h.set_max_retry(0);
+
+    std::vector<Hdlr::request_id_t> dispatched;
+    mgpp::err first_inline_err;
+    int resp_cb_calls = 0;
+    std::vector<std::string> responses;
+    std::vector<mgpp::err> resp_errs;
+
+    h.set_request_cb([&](Hdlr::request_id_t id, Hdlr::retry_state_t, const std::string& req) -> mgpp::err {
+        dispatched.push_back(id);
+        if (req == "first")
+            first_inline_err = h.response_success(id, std::string("first-response"));
+        return {};
+    });
+    h.set_response_cb([&](Hdlr::request_id_t, const std::string&, const std::string* resp, const mgpp::err& err) -> mgpp::err {
+        ++resp_cb_calls;
+        responses.push_back(resp ? *resp : std::string());
+        resp_errs.push_back(err);
+        return {};
+    });
+
+    const auto t0 = mgu_timestamp_get();
+    auto [id1, e1] = h.enqueue(std::string("first"));
+    auto [id2, e2] = h.enqueue(std::string("second"));
+    REQUIRE(e1.ok());
+    REQUIRE(e2.ok());
+
+    REQUIRE(h.poll(t0).ok());
+    REQUIRE(dispatched.size() == 1);
+    REQUIRE(dispatched[0] == id1);
+    REQUIRE(first_inline_err.ok());
+    REQUIRE(resp_cb_calls == 1);
+    REQUIRE(responses[0] == "first-response");
+
+    // first is already done: the next poll must dispatch second right away,
+    // without waiting for the first request to time out
+    REQUIRE(h.poll(t0).ok());
+    REQUIRE(dispatched.size() == 2);
+    REQUIRE(dispatched[1] == id2);
+
+    auto r = h.response_success(id2, std::string("second-response"));
+    REQUIRE(r.ok());
+    REQUIRE(resp_cb_calls == 2);
+    REQUIRE(responses[1] == "second-response");
+    REQUIRE(resp_errs[1].ok());
+
+    // nothing times out afterwards
+    REQUIRE(h.poll(t0 + 5000).ok());
+    REQUIRE(resp_cb_calls == 2);
 }
