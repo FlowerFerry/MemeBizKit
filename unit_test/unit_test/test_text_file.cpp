@@ -163,6 +163,48 @@ struct default_creator<EmptyDoc>
 
 } // namespace mmbkpp::app
 
+// ---------------------------------------------------------------------------
+// A document whose serialized form is the raw bytes, so tests can put
+// arbitrarily short content (0, 1, 2 bytes) under load()
+// ---------------------------------------------------------------------------
+struct RawTextDoc
+{
+    std::string raw;
+};
+
+namespace mmbkpp::app {
+
+template<>
+struct serializer<RawTextDoc>
+{
+    static inline outcome::checked<std::string, mgpp::err>
+    serialize(const RawTextDoc& obj)
+    {
+        return outcome::success(obj.raw);
+    }
+};
+
+template<>
+struct deserializer<RawTextDoc>
+{
+    static inline outcome::checked<RawTextDoc, mgpp::err>
+    deserialize(const std::string& str)
+    {
+        return outcome::success(RawTextDoc{ str });
+    }
+};
+
+template<>
+struct default_creator<RawTextDoc>
+{
+    static inline RawTextDoc create()
+    {
+        return RawTextDoc{ "default" };
+    }
+};
+
+} // namespace mmbkpp::app
+
 static std::string read_whole_file(const ghc::filesystem::path& _path)
 {
     std::ifstream ifs(_path.native(), std::ios::binary);
@@ -846,4 +888,121 @@ TEST_CASE("txtfile - concurrent saves of the same target never publish a partial
         }
         REQUIRE(entries == 1);
     }
+}
+
+// --- R16: BOM detection must not eat content shorter than the BOM ---
+
+static void write_raw_bytes(const ghc::filesystem::path& _path, const std::string& _bytes)
+{
+    std::ofstream ofs(_path.native(), std::ios::binary | std::ios::trunc);
+    ofs.write(_bytes.data(), _bytes.size());
+    ofs.close();
+}
+
+static std::string load_raw_text(const ghc::filesystem::path& _path, bool _bom_flag = true)
+{
+    mmbkpp::app::txtfile<RawTextDoc> f;
+    f.set_path(_path);
+    f.set_utf8_bom_flag(_bom_flag);
+    f.set_auto_create_flag(false);
+
+    auto result = f.load();
+    REQUIRE(result.has_value());
+    return result.value().raw;
+}
+
+TEST_CASE("txtfile - load keeps files shorter than three bytes intact", "[txtfile]")
+{
+    TempDir tmp;
+
+    SECTION("empty file")
+    {
+        auto filepath = tmp.path / "empty.cfg";
+        write_raw_bytes(filepath, "");
+        REQUIRE(load_raw_text(filepath).empty());
+    }
+
+    SECTION("one byte")
+    {
+        auto filepath = tmp.path / "one.cfg";
+        write_raw_bytes(filepath, "a");
+        REQUIRE(load_raw_text(filepath) == "a");
+    }
+
+    SECTION("two bytes")
+    {
+        auto filepath = tmp.path / "two.cfg";
+        write_raw_bytes(filepath, "ab");
+        REQUIRE(load_raw_text(filepath) == "ab");
+    }
+
+    SECTION("two bytes that look like the start of a BOM")
+    {
+        auto filepath = tmp.path / "two_partial_bom.cfg";
+        const std::string partial("\xEF\xBB", 2);
+        write_raw_bytes(filepath, partial);
+        REQUIRE(load_raw_text(filepath) == partial);
+    }
+}
+
+TEST_CASE("txtfile - load keeps three-byte and longer non-BOM text intact", "[txtfile]")
+{
+    TempDir tmp;
+
+    SECTION("three bytes")
+    {
+        auto filepath = tmp.path / "three.cfg";
+        write_raw_bytes(filepath, "abc");
+        REQUIRE(load_raw_text(filepath) == "abc");
+    }
+
+    SECTION("four bytes")
+    {
+        auto filepath = tmp.path / "four.cfg";
+        write_raw_bytes(filepath, "abcd");
+        REQUIRE(load_raw_text(filepath) == "abcd");
+    }
+
+    SECTION("three bytes starting like a partial BOM")
+    {
+        auto filepath = tmp.path / "three_partial_bom.cfg";
+        const std::string bytes("\xEF\xBB\x00", 3);
+        write_raw_bytes(filepath, bytes);
+        REQUIRE(load_raw_text(filepath) == bytes);
+    }
+}
+
+TEST_CASE("txtfile - load strips a UTF-8 BOM and accepts a BOM-only file", "[txtfile]")
+{
+    TempDir tmp;
+    const std::string bom("\xEF\xBB\xBF", 3);
+
+    SECTION("BOM followed by text")
+    {
+        auto filepath = tmp.path / "bom_text.cfg";
+        write_raw_bytes(filepath, bom + "hello");
+        REQUIRE(load_raw_text(filepath) == "hello");
+    }
+
+    SECTION("BOM followed by one byte")
+    {
+        auto filepath = tmp.path / "bom_one.cfg";
+        write_raw_bytes(filepath, bom + "a");
+        REQUIRE(load_raw_text(filepath) == "a");
+    }
+
+    SECTION("BOM only")
+    {
+        auto filepath = tmp.path / "bom_only.cfg";
+        write_raw_bytes(filepath, bom);
+        REQUIRE(load_raw_text(filepath).empty());
+    }
+}
+
+TEST_CASE("txtfile - BOM detection disabled leaves short files untouched", "[txtfile]")
+{
+    TempDir tmp;
+    auto filepath = tmp.path / "short_no_bom_check.cfg";
+    write_raw_bytes(filepath, "ab");
+    REQUIRE(load_raw_text(filepath, false) == "ab");
 }

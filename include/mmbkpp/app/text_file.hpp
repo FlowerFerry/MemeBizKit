@@ -236,7 +236,10 @@ namespace mmbkpp::app {
         if (size > max_file_size_)
             return outcome::failure(mgpp::err{ MGEC__ERR });
 
-        if (utf8_bom_) {
+        // BOM detection reads three bytes. A shorter file cannot start with a
+        // BOM, and read() would leave failbit set, making the rewind below a
+        // no-op and hiding the whole content from the deserializer.
+        if (utf8_bom_ && size >= 3) {
             char bom[3] = { 0 };
             ifs.read(bom, 3);
 
