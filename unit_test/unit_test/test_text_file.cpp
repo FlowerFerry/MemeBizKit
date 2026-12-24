@@ -15,6 +15,24 @@ namespace outcome = OUTCOME_V2_NAMESPACE;
 #include <string>
 #include <chrono>
 #include <iterator>
+#include <cerrno>
+#include <cstdlib>
+#include <cstring>
+#ifdef _WIN32
+#   ifndef NOMINMAX
+#       define NOMINMAX
+#   endif
+#   ifndef WIN32_LEAN_AND_MEAN
+#       define WIN32_LEAN_AND_MEAN
+#   endif
+#   include <windows.h>
+#else
+#   include <sys/stat.h>
+#   include <sys/types.h>
+#   include <sys/socket.h>
+#   include <sys/un.h>
+#   include <unistd.h>
+#endif
 
 // ---------------------------------------------------------------------------
 // 测试用文档类型
@@ -446,4 +464,212 @@ TEST_CASE("txtfile - repeated saves leave only the target file", "[txtfile]")
     }
     REQUIRE(entries == 1);
     REQUIRE(read_whole_file(filepath) == "value=2");
+}
+
+// --- R14: auto-create must only happen when the path is confirmed missing ---
+
+static std::string txtfile_err_text(const mgpp::err& err)
+{
+    const auto& msg = err.message();
+    return std::string(msg.data(), msg.size());
+}
+
+static void require_open_error_mentions_path(
+    const outcome::checked<TextFileDoc, mgpp::err>& result,
+    const ghc::filesystem::path& filepath)
+{
+    REQUIRE(result.has_error());
+    const std::string msg = txtfile_err_text(result.error());
+    INFO("load error: " << msg);
+    const std::string path_text = filepath.string();
+    REQUIRE(msg.find(path_text) != std::string::npos);
+    REQUIRE(msg.find("failed to open") != std::string::npos);
+    const auto sep = msg.find(": ");
+    REQUIRE(sep != std::string::npos);
+    REQUIRE(sep + 2 < msg.size()); // a non-empty reason follows the path
+}
+
+#ifdef _WIN32
+struct ExclusiveFileLock
+{
+    HANDLE handle = INVALID_HANDLE_VALUE;
+
+    explicit ExclusiveFileLock(const ghc::filesystem::path& p)
+    {
+        handle = ::CreateFileW(p.native().c_str(), GENERIC_READ, 0, nullptr,
+            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    }
+
+    ~ExclusiveFileLock()
+    {
+        if (handle != INVALID_HANDLE_VALUE)
+            ::CloseHandle(handle);
+    }
+
+    bool active() const { return handle != INVALID_HANDLE_VALUE; }
+};
+#else
+static bool create_unix_socket_file(const ghc::filesystem::path& path)
+{
+    ::unlink(path.c_str());
+    int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0)
+        return false;
+
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    const std::string path_text = path.string();
+    bool ok = false;
+    if (path_text.size() < sizeof(addr.sun_path)) {
+        std::strncpy(addr.sun_path, path_text.c_str(), sizeof(addr.sun_path) - 1);
+        ok = ::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0;
+    }
+    ::close(fd);
+    return ok;
+}
+
+struct PermissionDeniedGuard
+{
+    ghc::filesystem::path path;
+    bool active_ = false;
+    bool socket_ = false;
+    mode_t old_mode_ = 0;
+
+    explicit PermissionDeniedGuard(const ghc::filesystem::path& p) : path(p)
+    {
+        if (::geteuid() == 0) {
+            socket_ = create_unix_socket_file(path);
+            active_ = socket_;
+        }
+        else {
+            struct stat st{};
+            if (::stat(path.c_str(), &st) == 0) {
+                old_mode_ = st.st_mode & 07777;
+                active_ = ::chmod(path.c_str(), 0) == 0;
+            }
+        }
+    }
+
+    ~PermissionDeniedGuard()
+    {
+        if (socket_)
+            ::unlink(path.c_str());
+        else if (active_)
+            ::chmod(path.c_str(), old_mode_);
+    }
+
+    bool active() const { return active_; }
+    bool used_socket() const { return socket_; }
+};
+
+struct SocketUnopenableGuard
+{
+    ghc::filesystem::path path;
+    bool active_ = false;
+
+    explicit SocketUnopenableGuard(const ghc::filesystem::path& p) : path(p)
+    {
+        active_ = create_unix_socket_file(path);
+    }
+
+    ~SocketUnopenableGuard()
+    {
+        if (active_)
+            ::unlink(path.c_str());
+    }
+
+    bool active() const { return active_; }
+};
+#endif
+
+TEST_CASE("txtfile - existing unopenable path is not replaced by default content", "[txtfile]")
+{
+    TempDir tmp;
+    auto filepath = tmp.path / "permission_denied.txt";
+#ifdef _WIN32
+    // Opening a directory as a file fails with permission denied on Windows.
+    // MoveFileExW can replace an empty directory with a file, so the old
+    // auto-create path would replace this existing entry with the default.
+    ghc::filesystem::create_directories(filepath);
+#else
+    const std::string original = "value=original-content";
+    {
+        std::ofstream ofs(filepath.native(), std::ios::binary | std::ios::trunc);
+        ofs.write(original.data(), original.size());
+    }
+    REQUIRE(read_whole_file(filepath) == original);
+#endif
+
+    mmbkpp::app::txtfile<TextFileDoc> f;
+    f.set_path(filepath);
+    f.set_auto_create_flag(true);
+    f.set_utf8_bom_flag(false);
+
+#ifdef _WIN32
+    auto result = f.load();
+    require_open_error_mentions_path(result, filepath);
+    REQUIRE(ghc::filesystem::is_directory(filepath));
+#else
+    bool used_socket = false;
+    {
+        PermissionDeniedGuard guard{ filepath };
+        used_socket = guard.used_socket();
+        REQUIRE(guard.active());
+
+        auto result = f.load();
+        require_open_error_mentions_path(result, filepath);
+
+        if (used_socket) {
+            struct stat st{};
+            REQUIRE(::stat(filepath.c_str(), &st) == 0);
+            REQUIRE(S_ISSOCK(st.st_mode));
+        }
+    }
+
+    if (!used_socket)
+        REQUIRE(read_whole_file(filepath) == original);
+#endif
+    REQUIRE(!ghc::filesystem::exists(tmp_sibling(filepath)));
+}
+
+TEST_CASE("txtfile - temporarily occupied existing file is not replaced", "[txtfile]")
+{
+    TempDir tmp;
+    auto filepath = tmp.path / "temporarily_occupied.txt";
+    const std::string original = "value=original-content";
+    {
+        std::ofstream ofs(filepath.native(), std::ios::binary | std::ios::trunc);
+        ofs.write(original.data(), original.size());
+    }
+    REQUIRE(read_whole_file(filepath) == original);
+
+    mmbkpp::app::txtfile<TextFileDoc> f;
+    f.set_path(filepath);
+    f.set_auto_create_flag(true);
+    f.set_utf8_bom_flag(false);
+
+    {
+#ifdef _WIN32
+        ExclusiveFileLock guard{ filepath };
+#else
+        // POSIX has no mandatory share lock; an existing socket path cannot be
+        // opened as a file and is still replaceable by rename in this dir.
+        SocketUnopenableGuard guard{ filepath };
+#endif
+        REQUIRE(guard.active());
+
+        auto result = f.load();
+        require_open_error_mentions_path(result, filepath);
+
+#ifndef _WIN32
+        struct stat st{};
+        REQUIRE(::stat(filepath.c_str(), &st) == 0);
+        REQUIRE(S_ISSOCK(st.st_mode));
+#endif
+    }
+
+#ifdef _WIN32
+    REQUIRE(read_whole_file(filepath) == original);
+#endif
+    REQUIRE(!ghc::filesystem::exists(tmp_sibling(filepath)));
 }

@@ -24,6 +24,9 @@
 #endif
 
 #include <fstream>
+#include <cerrno>
+#include <cstring>
+#include <string>
 #if MMBKPP_OPT__USE_STD_FILESYSTEM__ENABLED
 #include <filesystem>
 #endif
@@ -97,8 +100,23 @@ namespace mmbkpp::app {
             return outcome::failure(mgpp::err{ MGEC__ERR });
         }
 
-        if (!__fs::exists(path_))
+        auto make_open_failure = [this](const std::string& _reason)
+            -> outcome::checked<object_t, mgpp::err>
         {
+            std::string text = "failed to open text file '";
+            text += path_.string();
+            text += "': ";
+            text += _reason;
+            return outcome::failure(mgpp::err{ MGEC__ERR,
+                memepp::string{ text.c_str(), static_cast<mmint_t>(text.size()) } });
+        };
+
+        std::error_code exists_ec;
+        if (!__fs::exists(path_, exists_ec))
+        {
+            if (exists_ec)
+                return make_open_failure(exists_ec.message());
+
             if (auto_create_) {
                 auto obj = default_creator<_Object>::create();
                 
@@ -114,21 +132,17 @@ namespace mmbkpp::app {
         }
 
         auto file_path = path_.native();
+        errno = 0;
         std::ifstream ifs(file_path, std::ios::binary);
         if (!ifs.is_open()) {
-
-            if (auto_create_) {
-                auto obj = default_creator<_Object>::create();
-
-                auto err = save(obj);
-                if (err)
-                    return outcome::failure(err);
-
-                return obj;
+            const int open_errno = errno;
+            std::string reason = "cannot open file";
+            if (open_errno != 0) {
+                const char* sys_msg = std::strerror(open_errno);
+                if (sys_msg != nullptr && sys_msg[0] != '\0')
+                    reason = sys_msg;
             }
-            else {
-                return outcome::failure(mgpp::err{ MGEC__ERR });
-            }
+            return make_open_failure(reason);
         }
 
         ifs.seekg(0, std::ios::end);
