@@ -632,6 +632,17 @@ inline mgpp::err lmdb_based_id_mapper<_NumTy>::remove_id(const memepp::buffer_vi
     err = strnum_env->do_write_begin(strnum_txn, strnum_dbi,
         [&](::MDB_env* _env, ::MDB_txn* _txn, ::MDB_dbi _dbi) -> mgpp::err 
         {
+            ::MDB_val old_val = { 0, nullptr };
+            ec = ::mdb_get(_txn, _dbi, &strnum_key, &old_val);
+            if (MEGO_SYMBOL__UNLIKELY(ec != 0)) {
+                return mgpp::err{ MGEC__ERR, 
+                    "failed to get lmdb value for lmdb_based_id_mapper" };
+            }
+            if (lmdb_based_id_mapper<_NumTy>::__decode_num(old_val.mv_data, old_val.mv_size) != _num_id) {
+                return mgpp::err{ MGEC__EXIST, 
+                    "lmdb_based_id_mapper string and num mappings do not match" };
+            }
+
             ec = ::mdb_del(_txn, _dbi, &strnum_key, nullptr);
             if (MEGO_SYMBOL__UNLIKELY(ec != 0)) {
                 return mgpp::err{ MGEC__ERR, 
@@ -660,6 +671,19 @@ inline mgpp::err lmdb_based_id_mapper<_NumTy>::remove_id(const memepp::buffer_vi
     err = numstr_env->do_write_begin(numstr_txn, numstr_dbi,
         [&](::MDB_env* _env, ::MDB_txn* _txn, ::MDB_dbi _dbi) -> mgpp::err 
         {
+            ::MDB_val old_val = { 0, nullptr };
+            ec = ::mdb_get(_txn, _dbi, &numstr_key, &old_val);
+            if (MEGO_SYMBOL__UNLIKELY(ec != 0)) {
+                return mgpp::err{ MGEC__ERR, 
+                    "failed to get lmdb value for lmdb_based_id_mapper" };
+            }
+            if (old_val.mv_size != static_cast<size_t>(_str_id.size())
+                || (old_val.mv_size != 0
+                    && ::memcmp(old_val.mv_data, _str_id.data(), old_val.mv_size) != 0)) {
+                return mgpp::err{ MGEC__EXIST, 
+                    "lmdb_based_id_mapper string and num mappings do not match" };
+            }
+
             ec = ::mdb_del(_txn, _dbi, &numstr_key, nullptr);
             if (MEGO_SYMBOL__UNLIKELY(ec != 0)) {
                 return mgpp::err{ MGEC__ERR, 

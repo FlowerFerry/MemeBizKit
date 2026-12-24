@@ -1654,3 +1654,113 @@ TEST_CASE("lmdb_based_id_mapper - set_db_mapsize after open is ignored", "[lmdb_
     REQUIRE(e_a.ok());
     REQUIRE(num_a == 1);
 }
+
+static void put_group_pairs(mmbkpp::app::lmdb_group& group,
+    const std::vector<std::pair<std::string, std::string>>& pairs)
+{
+    std::unordered_map<memepp::buffer_view, memepp::buffer_view> kvs;
+    for (const auto& p : pairs)
+        kvs.insert(std::make_pair(bv_of(p.first), bv_of(p.second)));
+    auto [ec, msg] = group.set_values(kvs);
+    REQUIRE(ec == 0);
+}
+
+static void require_buffer_text(const memepp::buffer& buf, const std::string& expected)
+{
+    REQUIRE(buf.size() == expected.size());
+    if (!expected.empty())
+        REQUIRE(std::memcmp(buf.data(), expected.data(), expected.size()) == 0);
+}
+
+static void check_group_get_values(mmbkpp::app::lmdb_group& group,
+    const std::vector<std::string>& keys,
+    const std::vector<std::string>& expected,
+    const std::vector<std::string>& preset = {})
+{
+    std::vector<memepp::buffer_view> key_views;
+    key_views.reserve(keys.size());
+    for (const auto& key : keys)
+        key_views.push_back(bv_of(key));
+
+    std::vector<memepp::buffer> values;
+    for (const auto& p : preset)
+        values.emplace_back(
+            reinterpret_cast<uint8_t*>(const_cast<char*>(p.data())),
+            static_cast<MemeInteger_t>(p.size()));
+
+    auto [ec, msg] = group.get_values(key_views, values);
+    REQUIRE(ec == 0);
+    REQUIRE(values.size() == expected.size());
+    for (size_t i = 0; i < expected.size(); ++i)
+        require_buffer_text(values[i], expected[i]);
+}
+
+// --- R13: duplicate keys in get_values must fill every output position ---
+
+TEST_CASE("lmdb_group - get_values fills consecutive duplicate keys", "[lmdb_group]")
+{
+    auto dir = make_temp_dir("group_dup_consec");
+    temp_dir_guard dir_guard{ dir };
+
+    const std::string ka = key_for_shard(0, "grp-dup-con-a-");
+    const std::string kb = key_for_shard(1, "grp-dup-con-b-");
+    REQUIRE(!ka.empty());
+    REQUIRE(!kb.empty());
+
+    mmbkpp::app::lmdb_group group;
+    group.set_dir_path(memepp::string_view{ dir.string().c_str(), static_cast<memepp::string_view::size_type>(dir.string().size()) });
+    put_group_pairs(group, { { ka, "value-A" }, { kb, "value-B" } });
+
+    check_group_get_values(group, { ka, ka, kb }, { "value-A", "value-A", "value-B" });
+}
+
+TEST_CASE("lmdb_group - get_values fills cross-position duplicate keys", "[lmdb_group]")
+{
+    auto dir = make_temp_dir("group_dup_cross");
+    temp_dir_guard dir_guard{ dir };
+
+    const std::string ka = key_for_shard(0, "grp-dup-cross-a-");
+    const std::string kb = key_for_shard(1, "grp-dup-cross-b-");
+    REQUIRE(!ka.empty());
+    REQUIRE(!kb.empty());
+
+    mmbkpp::app::lmdb_group group;
+    group.set_dir_path(memepp::string_view{ dir.string().c_str(), static_cast<memepp::string_view::size_type>(dir.string().size()) });
+    put_group_pairs(group, { { ka, "value-A" }, { kb, "value-B" } });
+
+    check_group_get_values(group, { ka, kb, ka }, { "value-A", "value-B", "value-A" });
+}
+
+TEST_CASE("lmdb_group - get_values fills all identical keys", "[lmdb_group]")
+{
+    auto dir = make_temp_dir("group_dup_all");
+    temp_dir_guard dir_guard{ dir };
+
+    const std::string ka = key_for_shard(0, "grp-dup-all-a-");
+    REQUIRE(!ka.empty());
+
+    mmbkpp::app::lmdb_group group;
+    group.set_dir_path(memepp::string_view{ dir.string().c_str(), static_cast<memepp::string_view::size_type>(dir.string().size()) });
+    put_group_pairs(group, { { ka, "value-A" } });
+
+    check_group_get_values(group, { ka, ka, ka }, { "value-A", "value-A", "value-A" });
+}
+
+TEST_CASE("lmdb_group - get_values overwrites reused output slots for duplicate keys", "[lmdb_group]")
+{
+    auto dir = make_temp_dir("group_dup_reuse");
+    temp_dir_guard dir_guard{ dir };
+
+    const std::string ka = key_for_shard(0, "grp-dup-reuse-a-");
+    const std::string kb = key_for_shard(1, "grp-dup-reuse-b-");
+    REQUIRE(!ka.empty());
+    REQUIRE(!kb.empty());
+
+    mmbkpp::app::lmdb_group group;
+    group.set_dir_path(memepp::string_view{ dir.string().c_str(), static_cast<memepp::string_view::size_type>(dir.string().size()) });
+    put_group_pairs(group, { { ka, "value-A" }, { kb, "value-B" } });
+
+    check_group_get_values(group, { ka, kb, ka },
+        { "value-A", "value-B", "value-A" },
+        { "stale-0", "stale-1", "stale-2" });
+}

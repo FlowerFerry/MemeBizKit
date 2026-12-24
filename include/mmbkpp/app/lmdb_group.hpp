@@ -246,7 +246,9 @@ namespace mmbkpp::app {
         const std::vector<memepp::buffer_view>& _keys,
         std::vector<memepp::buffer>& _values) const
     {
-        std::vector< std::unordered_map<memepp::buffer_view, int> >
+        // One unique key may occur at several output positions. Map each key
+        // to every position it should fill, and look the key up only once.
+        std::vector< std::unordered_map<memepp::buffer_view, std::vector<int>> >
             diversion_keys{ size_t(db_count_) };
 
         _values.resize(_keys.size());
@@ -255,7 +257,7 @@ namespace mmbkpp::app {
             auto& key = _keys[index];
             auto hash = __fnv1a_hash(key);
             auto db_index = hash % db_count_;
-            diversion_keys[db_index].insert(std::make_pair(key, index));
+            diversion_keys[db_index][key].push_back(index);
         }
 
         for (auto index = 0; index < db_count_; ++index) {
@@ -297,10 +299,12 @@ namespace mmbkpp::app {
                     return std::make_tuple(ec, "mdb_get failed");
                 }
 
-                _values[it.second] = 
-                    memepp::buffer{ 
-                        static_cast<uint8_t*>(val.mv_data), 
-                        static_cast<MemeInteger_t>(val.mv_size) };
+                for (int value_index : it.second) {
+                    _values[value_index] = 
+                        memepp::buffer{ 
+                            static_cast<uint8_t*>(val.mv_data), 
+                            static_cast<MemeInteger_t>(val.mv_size) };
+                }
             }
 
         }
