@@ -3,12 +3,18 @@
 #define MMBKPP_APP_TEXT_FILE_HPP_INCLUDED
 
 #include <mego/predef/os/linux.h>
+#include <mego/predef/os/windows.h>
 
 #ifndef MMBKPP_OPT__USE_STD_FILESYSTEM__ENABLED
 #define MMBKPP_OPT__USE_STD_FILESYSTEM__ENABLED 0
 #endif
 
-#if MEGO_OS__LINUX__AVAILABLE
+#if MEGO_OS__WINDOWS__AVAILABLE
+#   include <io.h>
+#   include <process.h>
+#   include <fcntl.h>
+#   include <sys/stat.h>
+#else
 #   include <unistd.h>
 #   include <fcntl.h>
 #endif
@@ -27,6 +33,9 @@
 #include <cerrno>
 #include <cstring>
 #include <string>
+#include <atomic>
+#include <chrono>
+#include <thread>
 #if MMBKPP_OPT__USE_STD_FILESYSTEM__ENABLED
 #include <filesystem>
 #endif
@@ -40,6 +49,81 @@ namespace mmbkpp::app {
 #else
     namespace __fs = ghc::filesystem;
 #endif
+
+    namespace txtfile_detail {
+
+        inline int open_exclusive(const __fs::path& _path)
+        {
+#if MEGO_OS__WINDOWS__AVAILABLE
+            return ::_wopen(_path.native().c_str(),
+                _O_WRONLY | _O_CREAT | _O_EXCL | _O_BINARY, _S_IREAD | _S_IWRITE);
+#else
+            return ::open(_path.native().c_str(), O_WRONLY | O_CREAT | O_EXCL, 0666);
+#endif
+        }
+
+        inline bool write_all(int _fd, const char* _data, std::size_t _size)
+        {
+            while (_size > 0) {
+#if MEGO_OS__WINDOWS__AVAILABLE
+                const unsigned int chunk = _size > 0x40000000u
+                    ? 0x40000000u : static_cast<unsigned int>(_size);
+                const int n = ::_write(_fd, _data, chunk);
+#else
+                const ssize_t n = ::write(_fd, _data, _size);
+#endif
+                if (n < 0) {
+                    if (errno == EINTR) {
+                        continue;
+                    }
+                    return false;
+                }
+                if (n == 0) {
+                    return false;
+                }
+                _data += n;
+                _size -= static_cast<std::size_t>(n);
+            }
+            return true;
+        }
+
+        inline bool sync_file(int _fd)
+        {
+#if MEGO_OS__WINDOWS__AVAILABLE
+            return ::_commit(_fd) == 0;
+#else
+            return ::fsync(_fd) == 0;
+#endif
+        }
+
+        inline bool close_file(int _fd)
+        {
+#if MEGO_OS__WINDOWS__AVAILABLE
+            return ::_close(_fd) == 0;
+#else
+            return ::close(_fd) == 0;
+#endif
+        }
+
+        inline void close_quiet(int _fd) noexcept
+        {
+#if MEGO_OS__WINDOWS__AVAILABLE
+            ::_close(_fd);
+#else
+            ::close(_fd);
+#endif
+        }
+
+        inline unsigned long long process_id() noexcept
+        {
+#if MEGO_OS__WINDOWS__AVAILABLE
+            return static_cast<unsigned long long>(::_getpid());
+#else
+            return static_cast<unsigned long long>(::getpid());
+#endif
+        }
+
+    } // namespace txtfile_detail
 
     template<typename _Object>
     class txtfile
@@ -176,54 +260,101 @@ namespace mmbkpp::app {
             return res.error();
         }
 
-        // Write next to the target and rename over it, so a half-written file is
-        // never visible under the target name.
-        __fs::path tmp_file = path_;
-        tmp_file += __fs::path(".tmp");
-        auto tmp_path = tmp_file.native();
-
-        std::ofstream ofs{ tmp_path, std::ios::trunc | std::ios::binary };
-        if (!ofs.is_open()) {
-            return mgpp::err{ MGEC__ERR };
-        }
-
+        // Everything is written from one buffer: the optional BOM followed by
+        // the serialized object.
+        std::string payload;
         if (utf8_bom_) {
-            char bom[] = { char(0xEF), char(0xBB), char(0xBF), '\0'};
-            ofs.write(bom, strlen(bom));
+            payload.append("\xEF\xBB\xBF", 3);
         }
+        payload += res.value();
 
-        ofs.write(res.value().data(), res.value().size());
-        if (!ofs.good()) {
-            ofs.close();
-            std::error_code ignored;
-            __fs::remove(tmp_file, ignored);
+        // Create a private temporary file next to the target. The name carries
+        // this process id and a per-process counter, and the file is created
+        // exclusively, so a pre-existing file is never reused and concurrent
+        // saves never share the same temporary file.
+        __fs::path tmp_file;
+        int fd = -1;
+        for (int attempt = 0; attempt < 64; ++attempt) {
+            static std::atomic<unsigned long long> sequence{ 0 };
+            const unsigned long long serial =
+                sequence.fetch_add(1, std::memory_order_relaxed);
+
+            std::string suffix = ".tmp.";
+            suffix += std::to_string(txtfile_detail::process_id());
+            suffix += ".";
+            suffix += std::to_string(serial);
+
+            tmp_file = path_;
+            tmp_file += __fs::path(suffix);
+
+            fd = txtfile_detail::open_exclusive(tmp_file);
+            if (fd >= 0) {
+                break;
+            }
+            if (errno != EEXIST) {
+                return mgpp::err{ MGEC__ERR };
+            }
+        }
+        if (fd < 0) {
             return mgpp::err{ MGEC__ERR };
         }
 
-        ofs.close();
+        // From here on every failure closes the descriptor (if it is still
+        // open) and removes only the temporary file created above.
+        bool fd_closed = false;
+        bool published = false;
+        MEGOPP_UTIL__ON_SCOPE_CLEANUP([&] {
+            if (!fd_closed) {
+                txtfile_detail::close_quiet(fd);
+            }
+            if (!published) {
+                std::error_code ignored;
+                __fs::remove(tmp_file, ignored);
+            }
+        });
 
-#if MEGO_OS__LINUX__AVAILABLE
+        if (!txtfile_detail::write_all(fd, payload.data(), payload.size())) {
+            return mgpp::err{ MGEC__ERR };
+        }
+
         // The bytes have to be durable before the rename publishes them.
-        auto fd = open(tmp_path.data(), O_RDONLY);
-        if (fd == -1) {
-            std::error_code ignored;
-            __fs::remove(tmp_file, ignored);
+        if (!txtfile_detail::sync_file(fd)) {
             return mgpp::err{ MGEC__ERR };
         }
-        MEGOPP_UTIL__ON_SCOPE_CLEANUP([&fd] { close(fd); });
 
-        fsync(fd);
-#endif
+        const bool closed = txtfile_detail::close_file(fd);
+        fd_closed = true;
+        if (!closed) {
+            return mgpp::err{ MGEC__ERR };
+        }
 
         // rename() replaces an existing target; ghc/std::filesystem map it to
-        // MoveFileExW(MOVEFILE_REPLACE_EXISTING) on Windows.
+        // MoveFileExW(MOVEFILE_REPLACE_EXISTING) on Windows. Two saves replacing
+        // the same target at the same time can make that call fail transiently
+        // and may even leave the target missing, so retry while the temporary
+        // file still holds the complete data.
         std::error_code ec;
-        __fs::rename(tmp_file, path_, ec);
-        if (ec) {
-            std::error_code ignored;
-            __fs::remove(tmp_file, ignored);
+        int rename_attempts = 0;
+        for (;;) {
+            ec.clear();
+            __fs::rename(tmp_file, path_, ec);
+            if (!ec) {
+                break;
+            }
+#if MEGO_OS__WINDOWS__AVAILABLE
+            const bool transient = ec.value() == 5    // ERROR_ACCESS_DENIED
+                || ec.value() == 32                   // ERROR_SHARING_VIOLATION
+                || ec.value() == 33;                  // ERROR_LOCK_VIOLATION
+            if (transient && ++rename_attempts <= 20) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                continue;
+            }
+#else
+            (void)rename_attempts;
+#endif
             return mgpp::err{ MGEC__ERR };
         }
+        published = true;
 
 #if MEGO_OS__LINUX__AVAILABLE
         // The rename lives in the parent directory, not in the file: fsync the

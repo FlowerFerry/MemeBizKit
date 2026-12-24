@@ -13,6 +13,8 @@ namespace outcome = OUTCOME_V2_NAMESPACE;
 #include <system_error>
 #include <fstream>
 #include <string>
+#include <atomic>
+#include <thread>
 #include <chrono>
 #include <iterator>
 #include <cerrno>
@@ -672,4 +674,176 @@ TEST_CASE("txtfile - temporarily occupied existing file is not replaced", "[txtf
     REQUIRE(read_whole_file(filepath) == original);
 #endif
     REQUIRE(!ghc::filesystem::exists(tmp_sibling(filepath)));
+}
+
+// --- R15: save() must use a private temporary file and check the write ---
+
+TEST_CASE("txtfile - save leaves an unrelated sibling .tmp file untouched", "[txtfile]")
+{
+    TempDir tmp;
+    auto filepath = tmp.path / "doc.cfg";
+    auto sibling = tmp_sibling(filepath);
+
+    const std::string original = "value=original-content";
+    const std::string unrelated = "UNRELATED-OTHER-OWNER-DATA";
+    {
+        std::ofstream ofs(filepath.native(), std::ios::binary | std::ios::trunc);
+        ofs.write(original.data(), original.size());
+    }
+    {
+        std::ofstream ofs(sibling.native(), std::ios::binary | std::ios::trunc);
+        ofs.write(unrelated.data(), unrelated.size());
+    }
+
+    mmbkpp::app::txtfile<TextFileDoc> f;
+    f.set_path(filepath);
+    f.set_utf8_bom_flag(false);
+
+    REQUIRE(f.save(TextFileDoc{ "test" }).ok());
+
+    // The save has to publish the new content without touching a file it did
+    // not create, even when that file happens to be called <target>.tmp.
+    REQUIRE(read_whole_file(filepath) == "value=test");
+    REQUIRE(ghc::filesystem::exists(sibling));
+    REQUIRE(read_whole_file(sibling) == unrelated);
+}
+
+TEST_CASE("txtfile - save into a new target does not consume an unrelated sibling .tmp file", "[txtfile]")
+{
+    TempDir tmp;
+    auto filepath = tmp.path / "fresh.cfg";
+    auto sibling = tmp_sibling(filepath);
+
+    const std::string unrelated = "UNRELATED-OTHER-OWNER-DATA-2";
+    {
+        std::ofstream ofs(sibling.native(), std::ios::binary | std::ios::trunc);
+        ofs.write(unrelated.data(), unrelated.size());
+    }
+
+    mmbkpp::app::txtfile<TextFileDoc> f;
+    f.set_path(filepath);
+    f.set_utf8_bom_flag(false);
+
+    REQUIRE(f.save(TextFileDoc{ "fresh" }).ok());
+
+    REQUIRE(read_whole_file(filepath) == "value=fresh");
+    REQUIRE(ghc::filesystem::exists(sibling));
+    REQUIRE(read_whole_file(sibling) == unrelated);
+}
+
+#ifdef _WIN32
+// Exclusive byte-range lock over a whole file: writes from any other handle
+// fail with ERROR_LOCK_VIOLATION. Used to make a save's final flush fail.
+struct ExclusiveRangeLock
+{
+    HANDLE handle = INVALID_HANDLE_VALUE;
+
+    explicit ExclusiveRangeLock(const ghc::filesystem::path& p)
+    {
+        handle = ::CreateFileW(p.native().c_str(),
+            GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (handle != INVALID_HANDLE_VALUE) {
+            OVERLAPPED ov{};
+            if (!::LockFileEx(handle, LOCKFILE_EXCLUSIVE_LOCK, 0,
+                    0xFFFFFFFFu, 0xFFFFFFFFu, &ov)) {
+                ::CloseHandle(handle);
+                handle = INVALID_HANDLE_VALUE;
+            }
+        }
+    }
+
+    ~ExclusiveRangeLock()
+    {
+        if (handle != INVALID_HANDLE_VALUE) {
+            OVERLAPPED ov{};
+            ::UnlockFileEx(handle, 0, 0xFFFFFFFFu, 0xFFFFFFFFu, &ov);
+            ::CloseHandle(handle);
+        }
+    }
+
+    bool active() const { return handle != INVALID_HANDLE_VALUE; }
+};
+
+TEST_CASE("txtfile - a locked sibling .tmp does not corrupt or block the save", "[txtfile]")
+{
+    TempDir tmp;
+    auto filepath = tmp.path / "locked_sibling.cfg";
+    auto sibling = tmp_sibling(filepath);
+
+    const std::string original = "value=original-config";
+    {
+        std::ofstream ofs(filepath.native(), std::ios::binary | std::ios::trunc);
+        ofs.write(original.data(), original.size());
+    }
+    {
+        std::ofstream ofs(sibling.native(), std::ios::binary | std::ios::trunc);
+        ofs.close();
+    }
+
+    ExclusiveRangeLock lock(sibling);
+    REQUIRE(lock.active());
+
+    mmbkpp::app::txtfile<TextFileDoc> f;
+    f.set_path(filepath);
+    f.set_utf8_bom_flag(false);
+
+    auto err = f.save(TextFileDoc{ "test" });
+
+    // Old code used the locked sibling as its temp file: the buffered write
+    // failed inside close(), that failure was ignored, and the empty temp
+    // file was renamed over the target while save() reported success.
+    REQUIRE(err.ok());
+    REQUIRE(read_whole_file(filepath) == "value=test");
+    REQUIRE(ghc::filesystem::exists(sibling));
+}
+#endif
+
+TEST_CASE("txtfile - concurrent saves of the same target never publish a partial file", "[txtfile]")
+{
+    TempDir tmp;
+    auto filepath = tmp.path / "concurrent.cfg";
+
+    const std::string payload_a(64u * 1024u, 'A');
+    const std::string payload_b(192u * 1024u, 'B');
+    const std::string expected_a = "value=" + payload_a;
+    const std::string expected_b = "value=" + payload_b;
+
+    const int rounds = 10;
+    for (int round = 0; round < rounds; ++round) {
+        std::error_code remove_ec;
+        ghc::filesystem::remove(filepath, remove_ec);
+
+        std::atomic<int> ready{ 0 };
+        bool ok_a = false;
+        bool ok_b = false;
+
+        auto save_one = [&](const std::string& payload, bool& ok) {
+            ready.fetch_add(1);
+            while (ready.load(std::memory_order_acquire) < 2)
+                std::this_thread::yield();
+
+            mmbkpp::app::txtfile<TextFileDoc> f;
+            f.set_path(filepath);
+            f.set_utf8_bom_flag(false);
+            ok = f.save(TextFileDoc{ payload }).ok();
+        };
+
+        std::thread ta([&] { save_one(payload_a, ok_a); });
+        std::thread tb([&] { save_one(payload_b, ok_b); });
+        ta.join();
+        tb.join();
+
+        INFO("round " << round << " ok_a=" << ok_a << " ok_b=" << ok_b);
+        const std::string content = read_whole_file(filepath);
+        REQUIRE((content == expected_a || content == expected_b));
+
+        int entries = 0;
+        for (const auto& entry : ghc::filesystem::directory_iterator(tmp.path)) {
+            (void)entry;
+            ++entries;
+        }
+        REQUIRE(entries == 1);
+    }
 }
