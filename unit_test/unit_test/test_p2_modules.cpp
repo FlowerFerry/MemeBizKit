@@ -1492,3 +1492,165 @@ TEST_CASE("lmdb_group - data written by one instance is read by the next", "[lmd
         REQUIRE(std::memcmp(out.data(), val.data(), val.size()) == 0);
     }
 }
+
+static bool same_dir_path(const memepp::string& _path, const fs::path& _expected)
+{
+    auto text = _expected.string();
+    return _path == memepp::string_view{ text.c_str(),
+        static_cast<memepp::string_view::size_type>(text.size()) };
+}
+
+// --- R12: configuration setters are initialization-only once envs are open ---
+
+TEST_CASE("lmdb_group - set_dir_path after open is ignored", "[lmdb_group]")
+{
+    auto dir_a = make_temp_dir("group_cfg_a");
+    auto dir_b = make_temp_dir("group_cfg_b");
+    temp_dir_guard guard_a{ dir_a };
+    temp_dir_guard guard_b{ dir_b };
+
+    const std::string k0 = key_for_shard(0, "grp-cfg0-");
+    const std::string k1 = key_for_shard(1, "grp-cfg1-");
+    const std::string k2 = key_for_shard(2, "grp-cfg2-");
+    REQUIRE(!k0.empty());
+    REQUIRE(!k1.empty());
+    REQUIRE(!k2.empty());
+
+    mmbkpp::app::lmdb_group group;
+    group.set_dir_path(memepp::string_view{ dir_a.string().c_str(), static_cast<memepp::string_view::size_type>(dir_a.string().size()) });
+    REQUIRE(same_dir_path(group.dir_path(), dir_a));
+
+    {
+        const std::string v0 = "a0";
+        const std::string v1 = "a1";
+        std::unordered_map<memepp::buffer_view, memepp::buffer_view> kvs;
+        kvs.insert(std::make_pair(bv_of(k0), bv_of(v0)));
+        kvs.insert(std::make_pair(bv_of(k1), bv_of(v1)));
+        auto [ec, msg] = group.set_values(kvs);
+        REQUIRE(ec == 0);
+    }
+
+    // Both shards are open in A now; switching the path must not take effect.
+    group.set_dir_path(memepp::string_view{ dir_b.string().c_str(), static_cast<memepp::string_view::size_type>(dir_b.string().size()) });
+    REQUIRE(same_dir_path(group.dir_path(), dir_a));
+
+    {
+        const std::string v0_new = "a0-after";
+        const std::string v2 = "a2-after";
+        std::unordered_map<memepp::buffer_view, memepp::buffer_view> kvs;
+        kvs.insert(std::make_pair(bv_of(k0), bv_of(v0_new)));
+        kvs.insert(std::make_pair(bv_of(k2), bv_of(v2)));
+        auto [ec, msg] = group.set_values(kvs);
+        REQUIRE(ec == 0);
+    }
+
+    {
+        const std::string expect[] = { "a0-after", "a1", "a2-after" };
+        const std::string keys[] = { k0, k1, k2 };
+        for (int i = 0; i < 3; ++i) {
+            memepp::buffer out;
+            auto [ec, msg] = group.get_value(bv_of(keys[i]), out);
+            REQUIRE(ec == 0);
+            REQUIRE(std::string(reinterpret_cast<const char*>(out.data()), out.size()) == expect[i]);
+        }
+    }
+
+    REQUIRE(fs::exists(dir_a / "lt.0.db" / "data.mdb"));
+    REQUIRE(fs::exists(dir_a / "lt.1.db" / "data.mdb"));
+    REQUIRE(fs::exists(dir_a / "lt.2.db" / "data.mdb"));
+    REQUIRE(!fs::exists(dir_b / "lt.0.db"));
+    REQUIRE(!fs::exists(dir_b / "lt.1.db"));
+    REQUIRE(!fs::exists(dir_b / "lt.2.db"));
+}
+
+TEST_CASE("lmdb_group - set_db_mapsize after open is ignored", "[lmdb_group]")
+{
+    auto dir = make_temp_dir("group_cfg_mapsize");
+    temp_dir_guard dir_guard{ dir };
+
+    const std::string k0 = key_for_shard(0, "grp-cfgmap0-");
+    const std::string k1 = key_for_shard(1, "grp-cfgmap1-");
+    REQUIRE(!k0.empty());
+    REQUIRE(!k1.empty());
+
+    mmbkpp::app::lmdb_group group;
+    group.set_dir_path(memepp::string_view{ dir.string().c_str(), static_cast<memepp::string_view::size_type>(dir.string().size()) });
+    const size_t original_mapsize = group.db_mapsize();
+
+    {
+        const std::string v = "small";
+        std::unordered_map<memepp::buffer_view, memepp::buffer_view> kvs;
+        kvs.insert(std::make_pair(bv_of(k0), bv_of(v)));
+        auto [ec, msg] = group.set_values(kvs);
+        REQUIRE(ec == 0);
+    }
+
+    group.set_db_mapsize(64 * 1024);
+    REQUIRE(group.db_mapsize() == original_mapsize);
+
+    const std::string big(128 * 1024, 'm');
+    {
+        std::unordered_map<memepp::buffer_view, memepp::buffer_view> kvs;
+        kvs.insert(std::make_pair(bv_of(k0), bv_of(big)));
+        auto [ec, msg] = group.set_values(kvs);
+        REQUIRE(ec == 0);
+    }
+    {
+        std::unordered_map<memepp::buffer_view, memepp::buffer_view> kvs;
+        kvs.insert(std::make_pair(bv_of(k1), bv_of(big)));
+        auto [ec, msg] = group.set_values(kvs);
+        REQUIRE(ec == 0);
+    }
+}
+
+TEST_CASE("lmdb_based_id_mapper - set_dir_path after open is ignored", "[lmdb_based_id_mapper]")
+{
+    auto dir_a = make_temp_dir("mapper_cfg_a");
+    auto dir_b = make_temp_dir("mapper_cfg_b");
+    temp_dir_guard guard_a{ dir_a };
+    temp_dir_guard guard_b{ dir_b };
+
+    mmbkpp::app::lmdb_based_id_mapper<uint32_t> mapper;
+    mapper.set_dir_path(memepp::string_view{ dir_a.string().c_str(), static_cast<memepp::string_view::size_type>(dir_a.string().size()) });
+    REQUIRE(same_dir_path(mapper.dir_path(), dir_a));
+    REQUIRE(mapper.insert_id(id_bv("A"), 1).ok());
+    REQUIRE(mapper.insert_id(id_bv("B"), 2).ok());
+
+    mapper.set_dir_path(memepp::string_view{ dir_b.string().c_str(), static_cast<memepp::string_view::size_type>(dir_b.string().size()) });
+    REQUIRE(same_dir_path(mapper.dir_path(), dir_a));
+
+    auto [num_a, e_a] = mapper.get_id(id_bv("A"));
+    REQUIRE(e_a.ok());
+    REQUIRE(num_a == 1);
+    auto [str_1, e_1] = mapper.get_id(static_cast<uint32_t>(1));
+    REQUIRE(e_1.ok());
+    REQUIRE(str_1 == "A");
+
+    REQUIRE(mapper.insert_id(id_bv("C"), 3).ok());
+    auto [num_c, e_c] = mapper.get_id(id_bv("C"));
+    REQUIRE(e_c.ok());
+    REQUIRE(num_c == 3);
+
+    REQUIRE(fs::exists(dir_a / "id_mapp" / "strnum.db" / "data.mdb"));
+    REQUIRE(fs::exists(dir_a / "id_mapp" / "numstr.db" / "data.mdb"));
+    REQUIRE(!fs::exists(dir_b / "id_mapp"));
+}
+
+TEST_CASE("lmdb_based_id_mapper - set_db_mapsize after open is ignored", "[lmdb_based_id_mapper]")
+{
+    auto dir = make_temp_dir("mapper_cfg_mapsize");
+    temp_dir_guard dir_guard{ dir };
+
+    mmbkpp::app::lmdb_based_id_mapper<uint32_t> mapper;
+    mapper.set_dir_path(memepp::string_view{ dir.string().c_str(), static_cast<memepp::string_view::size_type>(dir.string().size()) });
+    const size_t original_mapsize = mapper.db_mapsize();
+
+    REQUIRE(mapper.insert_id(id_bv("A"), 1).ok());
+
+    mapper.set_db_mapsize(64 * 1024);
+    REQUIRE(mapper.db_mapsize() == original_mapsize);
+
+    auto [num_a, e_a] = mapper.get_id(id_bv("A"));
+    REQUIRE(e_a.ok());
+    REQUIRE(num_a == 1);
+}

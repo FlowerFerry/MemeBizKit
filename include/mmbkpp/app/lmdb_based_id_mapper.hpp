@@ -34,6 +34,9 @@ public:
     lmdb_based_id_mapper();
     ~lmdb_based_id_mapper();
 
+    //! Configuration setters are initialization-only: once the environments
+    //! have been opened, set_dir_path/set_db_mapsize are ignored. Configure
+    //! them before the first operation.
     void set_dir_path(const memepp::string_view& _dir_path);
     void set_db_mapsize(size_t _db_mapsize);
     void set_num_generator(const num_generator_t& _num_generator);
@@ -119,6 +122,8 @@ template <typename _NumTy>
 inline void lmdb_based_id_mapper<_NumTy>::set_dir_path(const memepp::string_view& _dir_path)
 {
     std::lock_guard<std::mutex> lock(mtx_);
+    if (strnum_env_ || numstr_env_)
+        return;
     dir_path_ = _dir_path.to_string();
 }
 
@@ -126,6 +131,8 @@ template <typename _NumTy>
 inline void lmdb_based_id_mapper<_NumTy>::set_db_mapsize(size_t _db_mapsize)
 {
     std::lock_guard<std::mutex> lock(mtx_);
+    if (strnum_env_ || numstr_env_)
+        return;
     db_mapsize_ = _db_mapsize;
 }
 

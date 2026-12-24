@@ -25,6 +25,9 @@ namespace mmbkpp::app {
         lmdb_group();
         ~lmdb_group();
 
+        //! Configuration setters are initialization-only: once any shard
+        //! environment has been opened, they are ignored. Configure the path
+        //! and mapsize before the first read/write.
         void set_dir_path(const memepp::string_view& _path);
         void set_db_mapsize(size_t _size);
 
@@ -94,12 +97,16 @@ namespace mmbkpp::app {
     inline void lmdb_group::set_dir_path(const memepp::string_view& _path)
     {
         std::lock_guard<std::mutex> lock(mtx_);
+        if (!envs_.empty())
+            return;
         dir_path_ = _path.to_string();
     }
 
     inline void lmdb_group::set_db_mapsize(size_t _size)
     {
         std::lock_guard<std::mutex> lock(mtx_);
+        if (!envs_.empty())
+            return;
         db_mapsize_ = _size;
     }
 
