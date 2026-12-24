@@ -79,7 +79,7 @@ namespace mmbkpp::app {
         mutable std::map<int, lmdb_env_ptr> envs_;
     };
 
-    lmdb_group::lmdb_group(): 
+    inline lmdb_group::lmdb_group(): 
         dir_path_(mmupp::fs::relative_with_program_path("dbs")),
         file_prefix_("lt"),
         file_suffix_("db"),
@@ -88,7 +88,7 @@ namespace mmbkpp::app {
     {
     }
 
-    lmdb_group::~lmdb_group()
+    inline lmdb_group::~lmdb_group()
     {}
 
     inline void lmdb_group::set_dir_path(const memepp::string_view& _path)

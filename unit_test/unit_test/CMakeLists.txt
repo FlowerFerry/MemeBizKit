@@ -306,6 +306,8 @@ set(SRC_FILES
     test_i18n_catalog.cpp
     test_p2_modules.cpp
     test_sqlite3_sequence_files.cpp
+    test_sqlite3_sequence_linkage.cpp
+    test_lmdb_group_linkage.cpp
 )
 
 add_executable(${PROJECT_NAME} ${SRC_FILES})

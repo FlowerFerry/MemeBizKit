@@ -582,7 +582,7 @@ inline mgec_t sqlite3_sequence::check_and_create_dirs(
     return MGEC__OK;
 }
 
-sqlite3_sequence::sqlite3_sequence()
+inline sqlite3_sequence::sqlite3_sequence()
     : max_kb_(3 * 1024 * 1024)
     , max_idle_seconds_(600)
     , max_hdl_count_(128)
@@ -1230,7 +1230,7 @@ inline outcome::checked<sqlite3_hdl_sptr, mgpp::err>
     return get_hdl(_index, _node, false, _create_if_not_exist);
 }
 
-outcome::checked<sqlite3_hdl_sptr, mgpp::err>
+inline outcome::checked<sqlite3_hdl_sptr, mgpp::err>
     sqlite3_sequence::get_rw_hdl_wait_for(
         index_id_t _index, node_id_t _node,
         std::chrono::milliseconds _ms, bool _create_if_not_exist)
@@ -1252,7 +1252,7 @@ outcome::checked<sqlite3_hdl_sptr, mgpp::err>
     return outcome::failure(err);
 }
 
-outcome::checked<sqlite3_hdl_sptr, mgpp::err>
+inline outcome::checked<sqlite3_hdl_sptr, mgpp::err>
     sqlite3_sequence::get_rw_hdl_and_retry(
         index_id_t _index, node_id_t _node,
         mmint_t _try_count, bool _create_if_not_exist)
@@ -1275,7 +1275,7 @@ inline outcome::checked<sqlite3_hdl_sptr, mgpp::err>
     return get_hdl(_index, _node, true, false);
 }
 
-outcome::checked<sqlite3_hdl_sptr, mgpp::err>
+inline outcome::checked<sqlite3_hdl_sptr, mgpp::err>
     sqlite3_sequence::get_ro_hdl_wait_for(
         index_id_t _index, node_id_t _node, std::chrono::milliseconds _ms)
 {
@@ -1295,7 +1295,7 @@ outcome::checked<sqlite3_hdl_sptr, mgpp::err>
     return outcome::failure(err);
 }
 
-outcome::checked<sqlite3_hdl_sptr, mgpp::err>
+inline outcome::checked<sqlite3_hdl_sptr, mgpp::err>
     sqlite3_sequence::get_ro_hdl_and_retry(
         index_id_t _index, node_id_t _node, mmint_t _try_count)
 {
@@ -1642,7 +1642,7 @@ inline outcome::checked<sqlite3_sequence::count_t, mgpp::err>
     return outcome::success(count);
 }
 
-outcome::checked<sqlite3_sequence::count_t, mgpp::err> 
+inline outcome::checked<sqlite3_sequence::count_t, mgpp::err> 
     sqlite3_sequence::try_clean_dir_to_limit(sort_t _sort)
 {
     auto dir_u8path = dir_path();
@@ -1898,7 +1898,7 @@ outcome::checked<sqlite3_sequence::count_t, mgpp::err>
     return outcome::success(count);
 }
 
-outcome::checked<sqlite3_sequence::count_t, mgpp::err> 
+inline outcome::checked<sqlite3_sequence::count_t, mgpp::err> 
     sqlite3_sequence::try_clean_dir_by_removing_out_of_range(
         node_id_t _less_than_node, node_id_t _more_than_node)
 {
@@ -2089,7 +2089,7 @@ outcome::checked<sqlite3_sequence::count_t, mgpp::err>
     return outcome::success(count);
 }
 
-outcome::checked<sqlite3_sequence::count_t, mgpp::err> sqlite3_sequence::try_close_idle_hdl()
+inline outcome::checked<sqlite3_sequence::count_t, mgpp::err> sqlite3_sequence::try_close_idle_hdl()
 {
     std::unique_lock<std::mutex> locker(mtx_);
 
@@ -2193,7 +2193,7 @@ outcome::checked<sqlite3_sequence::count_t, mgpp::err> sqlite3_sequence::try_clo
 }
 
 
-outcome::checked<sqlite3_sequence::count_t, mgpp::err>
+inline outcome::checked<sqlite3_sequence::count_t, mgpp::err>
     sqlite3_sequence::try_checkpoint_idle_files(mmint_t _idle_seconds)
 {
     if (_idle_seconds < 0) {
