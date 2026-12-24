@@ -573,6 +573,45 @@ static long count_table_entries(const fs::path& dir, const char* table)
     return count;
 }
 
+TEST_CASE("lmdb_based_id_mapper - mismatched remove is refused and preserves both directions", "[lmdb_based_id_mapper]")
+{
+    auto dir = make_temp_dir("remove_mismatch");
+    temp_dir_guard dir_guard{ dir };
+
+    {
+        mmbkpp::app::lmdb_based_id_mapper<uint32_t> mapper;
+        mapper.set_dir_path(memepp::string_view{ dir.string().c_str(), static_cast<memepp::string_view::size_type>(dir.string().size()) });
+
+        REQUIRE(mapper.insert_id(id_bv("A"), 1).ok());
+        REQUIRE(mapper.insert_id(id_bv("B"), 2).ok());
+
+        // "A" is mapped to 1 and 2 belongs to "B"; removing the cross pair
+        // must be refused instead of deleting strnum["A"] and numstr[2].
+        auto err = mapper.remove_id(id_bv("A"), static_cast<uint32_t>(2));
+        REQUIRE(!err.ok());
+        REQUIRE(err.code() == MGEC__EXIST);
+
+        auto [num_a, e_a] = mapper.get_id(id_bv("A"));
+        REQUIRE(e_a.ok());
+        REQUIRE(num_a == 1);
+
+        auto [str_1, e_1] = mapper.get_id(static_cast<uint32_t>(1));
+        REQUIRE(e_1.ok());
+        REQUIRE(str_1 == "A");
+
+        auto [num_b, e_b] = mapper.get_id(id_bv("B"));
+        REQUIRE(e_b.ok());
+        REQUIRE(num_b == 2);
+
+        auto [str_2, e_2] = mapper.get_id(static_cast<uint32_t>(2));
+        REQUIRE(e_2.ok());
+        REQUIRE(str_2 == "B");
+    }
+
+    REQUIRE(count_table_entries(dir, "strnum") == 2);
+    REQUIRE(count_table_entries(dir, "numstr") == 2);
+}
+
 TEST_CASE("lmdb_based_id_mapper - duplicate insert returns the stored num", "[lmdb_based_id_mapper]")
 {
     auto dir = make_temp_dir("dup_str");
