@@ -9,7 +9,11 @@
 #include <fstream>
 #include <string>
 #include <system_error>
+#include <cstring>
+#include <cctype>
 #include <unordered_map>
+
+#include <mego/predef/os/windows.h>
 
 #include <memepp/string.hpp>
 #include <memepp/string_view.hpp>
@@ -24,6 +28,43 @@
 #include <ghc/filesystem.hpp>
 
 namespace mmbkpp::app {
+
+    namespace txtfile_monitor_detail {
+
+        inline std::string basename_of(const std::string& _path)
+        {
+            const std::size_t pos = _path.find_last_of("/\\");
+            return pos == std::string::npos ? _path : _path.substr(pos + 1);
+        }
+
+        inline std::string watch_dir_of(const std::string& _path)
+        {
+            const std::size_t pos = _path.find_last_of("/\\");
+            if (pos == std::string::npos)
+                return ".";
+            if (pos == 0)
+                return _path.substr(0, 1);
+            return _path.substr(0, pos);
+        }
+
+        inline bool filename_equal(const std::string& _lhs, const std::string& _rhs)
+        {
+#if MEGO_OS__WINDOWS__AVAILABLE
+            if (_lhs.size() != _rhs.size())
+                return false;
+            for (std::size_t i = 0; i < _lhs.size(); ++i) {
+                const unsigned char l = static_cast<unsigned char>(_lhs[i]);
+                const unsigned char r = static_cast<unsigned char>(_rhs[i]);
+                if (std::tolower(l) != std::tolower(r))
+                    return false;
+            }
+            return true;
+#else
+            return _lhs == _rhs;
+#endif
+        }
+
+    } // namespace txtfile_monitor_detail
 
     //! @brief Watches a text file and parses it again whenever it changes.
     //!
@@ -92,14 +133,19 @@ namespace mmbkpp::app {
         
         void __check_exist_and_create(const memepp::string_view& _filepath);
         void __read_file_once();
+        void __start_read(const std::string& _path);
+        std::string __current_filepath();
 
         std::mutex mutex_;
         std::thread thread_;
         std::shared_ptr<uvw::Loop> loop_;
         bool internal_loop_;
         bool external_stopped_;
+        bool pending_reload_;
+        bool file_open_;
         uint32_t max_file_size_;
         memepp::string filepath_;
+        std::string last_content_;
         std::shared_ptr<object_t>  curr_object_;
         std::unordered_map<memepp::string_view, std::shared_ptr<change_cb>> change_callbacks_;
         std::shared_ptr<parse_cb>  parse_callback_;
@@ -115,6 +161,8 @@ namespace mmbkpp::app {
     txtfile_monitor<_Object>::txtfile_monitor():
         internal_loop_(false),
         external_stopped_(false),
+        pending_reload_(false),
+        file_open_(false),
         max_file_size_(1024 * 1024 * 10)
     {
     }
@@ -179,6 +227,7 @@ namespace mmbkpp::app {
 
         auto filepath = filepath_;
         auto path = mm_to<std::string>(filepath);
+        last_content_.clear();
 
         // Validate the path before creating the loop or any handle, so a bad
         // configuration never leaves a half-initialised monitor behind.
@@ -236,10 +285,14 @@ namespace mmbkpp::app {
             {
             });
 
+            // Watch the parent directory and filter events by the target file
+            // name. Watching the file itself detaches the watch after a rename
+            // replaces it (inotify watches the inode, not the path).
+            const std::string watch_dir = txtfile_monitor_detail::watch_dir_of(path);
 #ifdef MMBKPP_WRAP_UVW_3_0_DISABLED
-            fs_ev_->start(path, uvw::FsEventHandle::Event::STAT);
+            fs_ev_->start(watch_dir, uvw::FsEventHandle::Event::STAT);
 #else
-            fs_ev_->start(path, uvw::fs_event_handle::event_flags::STAT);
+            fs_ev_->start(watch_dir, uvw::fs_event_handle::event_flags::STAT);
 #endif
 
             locker.lock();
@@ -328,15 +381,34 @@ namespace mmbkpp::app {
     template<typename _Object>
     void txtfile_monitor<_Object>::__on_file_changed(const memepp::string_view& _data)
     {
+        // txtfile::save() writes a UTF-8 BOM by default and txtfile::load()
+        // strips it before deserializing; hand the parser the same text.
+        const char* bytes = _data.data();
+        std::size_t size = _data.size();
+        if (size >= 3
+            && static_cast<unsigned char>(bytes[0]) == 0xEF
+            && static_cast<unsigned char>(bytes[1]) == 0xBB
+            && static_cast<unsigned char>(bytes[2]) == 0xBF) {
+            bytes += 3;
+            size -= 3;
+        }
+
         std::unique_lock<std::mutex> locker(mutex_);
         if (parse_callback_ == nullptr)
             return;
+        // A replacement emits several events; an extra read that sees the same
+        // bytes as the last parsed content must not fire the callbacks again.
+        if (last_content_.size() == size
+            && (size == 0 || std::memcmp(last_content_.data(), bytes, size) == 0))
+            return;
         auto parse_cb = parse_callback_;
         locker.unlock();
+
         auto object = std::make_shared<object_t>();
-        if (!(*parse_cb)(_data, object))
+        if (!(*parse_cb)(mm_view(bytes, size), object))
             return;
         locker.lock();
+        last_content_.assign(bytes, size);
         curr_object_ = object;
         auto change_callbacks = change_callbacks_;
         locker.unlock();
@@ -358,6 +430,8 @@ namespace mmbkpp::app {
                 return;
             path = pending_filepath_;
             pending_filepath_.reset();
+            // The new file is parsed once regardless of its content.
+            last_content_.clear();
         }
 
         // Retire the old watch and any read still in flight. This callback owns
@@ -371,6 +445,8 @@ namespace mmbkpp::app {
             file_->close();
             file_.reset();
         }
+        pending_reload_ = false;
+        file_open_ = false;
 
         __check_exist_and_create(path);
 
@@ -384,10 +460,11 @@ namespace mmbkpp::app {
         {
         });
 
+        const std::string watch_dir = txtfile_monitor_detail::watch_dir_of(native);
 #ifdef MMBKPP_WRAP_UVW_3_0_DISABLED
-        fs_ev_->start(native, uvw::FsEventHandle::Event::STAT);
+        fs_ev_->start(watch_dir, uvw::FsEventHandle::Event::STAT);
 #else
-        fs_ev_->start(native, uvw::fs_event_handle::event_flags::STAT);
+        fs_ev_->start(watch_dir, uvw::fs_event_handle::event_flags::STAT);
 #endif
 
         // The previous object belongs to the previous file, so parse the new
@@ -425,6 +502,9 @@ namespace mmbkpp::app {
         // A path change posted just before stop must not be applied to a loop
         // that is being torn down.
         pending_filepath_.reset();
+        pending_reload_ = false;
+        file_open_ = false;
+        last_content_.clear();
 
         // The loop reference is released only after the handles were closed.
         // For an internal loop the owner thread is still inside run(); the
@@ -437,95 +517,156 @@ namespace mmbkpp::app {
     }
 
     template<typename _Object>
+    std::string txtfile_monitor<_Object>::__current_filepath()
+    {
+        std::lock_guard<std::mutex> locker(mutex_);
+        return mm_to<std::string>(filepath_);
+    }
+
+    template<typename _Object>
     void txtfile_monitor<_Object>::__on_fs_event(const uvw::FsEventEvent& _event, uvw::FsEventHandle& _handle)
     {
-        auto path = _handle.path();
+        (void)_handle;
+
+        // The watch is installed on the parent directory, so the event names
+        // the changed entry. Accept both content changes and rename/replace
+        // notifications; txtfile::save() publishes through a rename.
+#ifdef MMBKPP_WRAP_UVW_3_0_DISABLED
+        if (static_cast<int>(_event.flags) == 0)
+            return;
+#else
+        const int flags = static_cast<int>(_event.flags);
+        const int rename_flag = static_cast<int>(uvw::fs_event_handle::watch::RENAME);
+        const int change_flag = static_cast<int>(uvw::fs_event_handle::watch::CHANGE);
+        if ((flags & (rename_flag | change_flag)) == 0)
+            return;
+#endif
+
+        const std::string target = __current_filepath();
+        if (target.empty())
+            return;
+
+        if (_event.filename != nullptr) {
+            const std::string event_name = txtfile_monitor_detail::basename_of(_event.filename);
+            const std::string target_name = txtfile_monitor_detail::basename_of(target);
+            if (!txtfile_monitor_detail::filename_equal(event_name, target_name))
+                return;
+        }
+
+        // Coalesce the burst of events a replacement produces: only one read
+        // runs at a time, and events arriving meanwhile collapse into a single
+        // follow-up read so the latest content is always the last one reported.
+        __start_read(target);
+    }
+
+    template<typename _Object>
+    void txtfile_monitor<_Object>::__start_read(const std::string& _path)
+    {
+        if (file_ != nullptr) {
+            pending_reload_ = true;
+            return;
+        }
+        pending_reload_ = false;
+        file_open_ = false;
 
 #ifdef MMBKPP_WRAP_UVW_3_0_DISABLED
-        if (_event.flags & uvw::Flags<uvw::FsEventHandle::Event>(uvw::FsEventHandle::Event::STAT))
+        file_ = uvw_get_loop(*fs_ev_).resource<uvw::FileReq>();
+        file_->on<uvw::ErrorEvent>([this](const uvw::ErrorEvent& _ev, uvw::FileReq&)
         {
-            if (file_) {
-                return;
+            file_->close();
+            file_.reset();
+        });
+
+        file_->on< uvw::FsEvent<uvw::FileReq::Type::OPEN> >([this](const uvw::FsEvent<uvw::FileReq::Type::OPEN>&, uvw::FileReq& _handle)
+        {
+            _handle.stat();
+        });
+
+        file_->on< uvw::FsEvent<uvw::FileReq::Type::FSTAT> >([this](const uvw::FsEvent<uvw::FileReq::Type::STAT>& _ev, uvw::FileReq& _handle)
+        {
+            auto size = _ev.stat.st_size;
+            if (size >= 0 && size < max_file_size_) {
+                _handle.read(0, (uint32_t)size);
             }
+            else {
+                _handle.close();
+                file_.reset();
+            }
+        });
 
-            file_ = uvw_get_loop(_handle).resource<uvw::FileReq>();
-            file_->on<uvw::ErrorEvent>([this](const uvw::ErrorEvent& _ev, uvw::FileReq&) 
+        file_->on< uvw::FsEvent<uvw::FileReq::Type::READ> >([this](const uvw::FsEvent<uvw::FileReq::Type::READ>& _ev, uvw::FileReq& _handle)
+        {
+            auto data = mm_view(_ev.data.get(), _ev.size);
+            __on_file_changed(data);
+
+            _handle.close();
+            file_.reset();
+        });
+
+        file_->open(_path, uvw::FileReq::FileOpen::RDONLY, 0);
+#else
+        file_ = mmbkpp::uvw_get_loop(*fs_ev_).resource<uvw::FileReq>();
+        file_->on< uvw::FsEvent >([this](const uvw::FsEvent& _ev, uvw::FileReq& _handle)
+        {
+            if (_ev.type == uvw::fs_req::fs_type::OPEN)
             {
-				file_->close();
-				file_.reset();
-            });
-
-            file_->on< uvw::FsEvent<uvw::FileReq::Type::OPEN> >([this](const uvw::FsEvent<uvw::FileReq::Type::OPEN>&, uvw::FileReq& _handle) 
+                file_open_ = true;
+                _handle.stat();
+            }
+            else if (_ev.type == uvw::fs_req::fs_type::READ)
             {
-				_handle.stat();
-            });
+                auto data = mm_view(_ev.read.data.get(), _ev.result);
+                __on_file_changed(data);
 
-            file_->on< uvw::FsEvent<uvw::FileReq::Type::FSTAT> >([this](const uvw::FsEvent<uvw::FileReq::Type::STAT>& _ev, uvw::FileReq& _handle) 
+                file_open_ = false;
+                _handle.close();
+            }
+            else if (_ev.type == uvw::fs_req::fs_type::FSTAT)
             {
                 auto size = _ev.stat.st_size;
                 if (size >= 0 && size < max_file_size_) {
                     _handle.read(0, (uint32_t)size);
                 }
                 else {
+                    file_open_ = false;
                     _handle.close();
-                    file_.reset();
                 }
-            });
-
-            file_->on< uvw::FsEvent<uvw::FileReq::Type::READ> >([this](const uvw::FsEvent<uvw::FileReq::Type::READ>& _ev, uvw::FileReq& _handle) 
-            {
-                auto data = mm_view(_ev.data.get(), _ev.size);
-                __on_file_changed(data);
-
-                _handle.close();
-                file_.reset();
-            });
-
-			file_->open(path, uvw::FileReq::FileOpen::RDONLY, 0);
-        }
-#else
-        if (_event.flags == uvw::fs_event_handle::watch::CHANGE)
-        {
-            if (file_) {
-                return;
             }
-            file_ = mmbkpp::uvw_get_loop(_handle).resource<uvw::FileReq>();
-            file_->on< uvw::FsEvent >([this](const uvw::FsEvent& _ev, uvw::FileReq& _handle)
+            else if (_ev.type == uvw::fs_req::fs_type::CLOSE)
             {
-                if (_ev.type == uvw::fs_req::fs_type::OPEN)
-                {
-                    _handle.stat();
+                file_open_ = false;
+                file_.reset();
+                if (pending_reload_) {
+                    pending_reload_ = false;
+                    const std::string path = __current_filepath();
+                    if (!path.empty())
+                        __start_read(path);
                 }
-                else if (_ev.type == uvw::fs_req::fs_type::READ)
-                {
-                    auto data = mm_view(_ev.read.data.get(), _ev.result);
-                    __on_file_changed(data);
+            }
+        });
 
-                    _handle.close();
-                }
-                else if (_ev.type == uvw::fs_req::fs_type::FSTAT)
-                {
-                    auto size = _ev.stat.st_size;
-                    if (size >= 0 && size < max_file_size_) {
-                        _handle.read(0, (uint32_t)size);
-                    }
-                    else {
-                        _handle.close();
-                    }
-                }
-                else if (_ev.type == uvw::fs_req::fs_type::CLOSE)
-                {
-                    file_.reset();
-                }
-            });
-
-            file_->on<uvw::ErrorEvent>([this](const uvw::ErrorEvent& _err, uvw::FileReq& _handle)
-            {
+        file_->on<uvw::ErrorEvent>([this](const uvw::ErrorEvent&, uvw::FileReq& _handle)
+        {
+            // A request that failed before the file was opened (for example an
+            // open() racing with a rename that replaces the target) has no valid
+            // descriptor: closing it would fail again and loop forever. Reset
+            // the request instead and let the next event retry.
+            if (file_open_) {
+                file_open_ = false;
                 _handle.close();
-            });
-            
-            file_->open(path, uvw::file_req::file_open_flags::RDONLY, 0);
-        }
+            }
+            else {
+                file_.reset();
+                if (pending_reload_) {
+                    pending_reload_ = false;
+                    const std::string path = __current_filepath();
+                    if (!path.empty())
+                        __start_read(path);
+                }
+            }
+        });
+
+        file_->open(_path, uvw::file_req::file_open_flags::RDONLY, 0);
 #endif
     }
 

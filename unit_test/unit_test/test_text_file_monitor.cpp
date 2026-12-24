@@ -1,6 +1,21 @@
-﻿#include <catch2/catch.hpp>
+﻿#ifndef NOMINMAX
+#   define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#   define WIN32_LEAN_AND_MEAN
+#endif
+
+#include <catch2/catch.hpp>
 #include <mmbkpp/app/text_file_monitor.hpp>
 #include <mmbkpp/wrap/uvw/loop.h>
+
+#include <megopp/err/err.h>
+#include <mego/err/ec.h>
+// outcome 命名空间别名，与 text_file.hpp 内部一致
+#include <outcome/result.hpp>
+namespace outcome = OUTCOME_V2_NAMESPACE;
+
+#include <mmbkpp/app/text_file.hpp>
 
 #include <ghc/filesystem.hpp>
 #include <memepp/string.hpp>
@@ -25,6 +40,46 @@ struct MonitorDoc
 };
 
 using Monitor = mmbkpp::app::txtfile_monitor<MonitorDoc>;
+
+// ---------------------------------------------------------------------------
+// txtfile<MonitorDoc> policy specialisations: lets the tests save through the
+// same serializer contract the monitor's parse callback mirrors.
+// ---------------------------------------------------------------------------
+namespace mmbkpp::app {
+
+template<>
+struct serializer<MonitorDoc>
+{
+    static inline outcome::checked<std::string, mgpp::err>
+    serialize(const MonitorDoc& obj)
+    {
+        return outcome::success(std::string("value=") + obj.content);
+    }
+};
+
+template<>
+struct deserializer<MonitorDoc>
+{
+    static inline outcome::checked<MonitorDoc, mgpp::err>
+    deserialize(const std::string& str)
+    {
+        const std::string prefix = "value=";
+        if (str.substr(0, prefix.size()) == prefix)
+            return outcome::success(MonitorDoc{ str.substr(prefix.size()) });
+        return outcome::failure(mgpp::err{ MGEC__ERR });
+    }
+};
+
+template<>
+struct default_creator<MonitorDoc>
+{
+    static inline MonitorDoc create()
+    {
+        return MonitorDoc{ "default" };
+    }
+};
+
+} // namespace mmbkpp::app
 
 // ---------------------------------------------------------------------------
 // RAII 临时目录
@@ -450,4 +505,219 @@ TEST_CASE("txtfile_monitor - set_filepath re-hooks the watch onto the new file",
     REQUIRE(after_old_change == after_switch);         // old file no longer watched
     REQUIRE(after_new_change > after_old_change);      // new file is watched
     REQUIRE(seen_content == "SECOND-changed");
+}
+
+// ---------------------------------------------------------------------------
+// R17: txtfile::save() and txtfile_monitor must agree on what changed.
+// save() publishes the new file by renaming a temp file over the target; the
+// monitor has to reload that replacement and hand parsable text to its parse
+// callback (same contract as txtfile::load(), which strips the default BOM).
+// ---------------------------------------------------------------------------
+
+TEST_CASE("txtfile_monitor - save() with the default BOM setting reloads the saved content", "[txtfile_monitor]")
+{
+    MonitorTempDir tmp;
+    auto filepath = tmp.path / "saved_default_bom.txt";
+
+    {
+        std::ofstream ofs(filepath.native(), std::ios::binary);
+        ofs << "value=initial";
+    }
+
+    // Project default: txtfile::save() writes a UTF-8 BOM.
+    mmbkpp::app::txtfile<MonitorDoc> saver;
+    saver.set_path(filepath);
+
+    Monitor m;
+    m.set_filepath(to_mm(filepath));
+    m.set_parse_callback([](const memepp::string_view& data, std::shared_ptr<MonitorDoc>& doc) -> int {
+        // Mirrors deserializer<MonitorDoc>: the BOM is not part of the text
+        // handed to the parser.
+        const std::string text(data.data(), data.size());
+        const std::string prefix = "value=";
+        if (text.size() < prefix.size() || text.compare(0, prefix.size(), prefix) != 0)
+            return 0;
+        doc->content = text.substr(prefix.size());
+        return 1;
+    });
+
+    std::atomic<int> change_count{ 0 };
+    std::string last_content;
+    std::mutex content_mutex;
+    m.set_change_callback("r17_default_bom", [&](const std::shared_ptr<MonitorDoc>& doc) {
+        std::lock_guard<std::mutex> lk(content_mutex);
+        last_content = doc->content;
+        ++change_count;
+    });
+
+    REQUIRE(m.start() == 0);
+
+    // start() keeps its contract: the existing file is not parsed.
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    const int after_start = change_count.load();
+
+    REQUIRE(saver.save(MonitorDoc{ "save-1" }).ok());
+
+    int waited = 0;
+    while (change_count.load() == after_start && waited < 1500) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        waited += 20;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    const int after_save1 = change_count.load();
+    std::string content_after_save1;
+    {
+        std::lock_guard<std::mutex> lk(content_mutex);
+        content_after_save1 = last_content;
+    }
+
+    REQUIRE(saver.save(MonitorDoc{ "save-2" }).ok());
+
+    waited = 0;
+    while (change_count.load() == after_save1 && waited < 1500) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        waited += 20;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    const int after_save2 = change_count.load();
+    std::string content_after_save2;
+    {
+        std::lock_guard<std::mutex> lk(content_mutex);
+        content_after_save2 = last_content;
+    }
+
+    m.stop();
+
+    REQUIRE(after_start == 0);
+    REQUIRE(after_save1 > after_start);
+    REQUIRE(content_after_save1 == "save-1");
+    REQUIRE(after_save2 > after_save1);
+    REQUIRE(content_after_save2 == "save-2");
+}
+
+TEST_CASE("txtfile_monitor - repeated save() delivers the latest content", "[txtfile_monitor]")
+{
+    MonitorTempDir tmp;
+    auto filepath = tmp.path / "saved_repeated.txt";
+
+    {
+        std::ofstream ofs(filepath.native(), std::ios::binary);
+        ofs << "value=initial";
+    }
+
+    mmbkpp::app::txtfile<MonitorDoc> saver;
+    saver.set_path(filepath);
+    saver.set_utf8_bom_flag(false);
+
+    Monitor m;
+    m.set_filepath(to_mm(filepath));
+    m.set_parse_callback([](const memepp::string_view& data, std::shared_ptr<MonitorDoc>& doc) -> int {
+        const std::string text(data.data(), data.size());
+        const std::string prefix = "value=";
+        if (text.size() < prefix.size() || text.compare(0, prefix.size(), prefix) != 0)
+            return 0;
+        doc->content = text.substr(prefix.size());
+        return 1;
+    });
+
+    std::atomic<int> change_count{ 0 };
+    std::string last_content;
+    std::mutex content_mutex;
+    m.set_change_callback("r17_repeated", [&](const std::shared_ptr<MonitorDoc>& doc) {
+        std::lock_guard<std::mutex> lk(content_mutex);
+        last_content = doc->content;
+        ++change_count;
+    });
+
+    REQUIRE(m.start() == 0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+
+    const int saves = 5;
+    for (int i = 1; i <= saves; ++i)
+        REQUIRE(saver.save(MonitorDoc{ "save-" + std::to_string(i) }).ok());
+
+    const std::string expected = "save-" + std::to_string(saves);
+    auto latest_is = [&](const std::string& want) {
+        std::lock_guard<std::mutex> lk(content_mutex);
+        return last_content == want;
+    };
+
+    int waited = 0;
+    while (!latest_is(expected) && waited < 2500) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        waited += 20;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+
+    const int total = change_count.load();
+    std::string seen;
+    {
+        std::lock_guard<std::mutex> lk(content_mutex);
+        seen = last_content;
+    }
+
+    m.stop();
+
+    REQUIRE(total >= 1);
+    REQUIRE(seen == expected);
+}
+
+TEST_CASE("txtfile_monitor - changes to a sibling file in the same directory are ignored", "[txtfile_monitor]")
+{
+    MonitorTempDir tmp;
+    auto filepath = tmp.path / "watched.txt";
+    auto sibling = tmp.path / "sibling.txt";
+    auto sibling_tmp = tmp.path / "sibling.txt.tmp";
+
+    {
+        std::ofstream ofs(filepath.native(), std::ios::binary);
+        ofs << "value=watched";
+    }
+    {
+        std::ofstream ofs(sibling.native(), std::ios::binary);
+        ofs << "value=sibling";
+    }
+
+    Monitor m;
+    m.set_filepath(to_mm(filepath));
+    m.set_parse_callback([](const memepp::string_view& data, std::shared_ptr<MonitorDoc>& doc) -> int {
+        doc->content.assign(data.data(), data.size());
+        return 1;
+    });
+
+    std::atomic<int> change_count{ 0 };
+    m.set_change_callback("r17_sibling", [&](const std::shared_ptr<MonitorDoc>&) {
+        ++change_count;
+    });
+
+    REQUIRE(m.start() == 0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+
+    // In-place write of the sibling.
+    {
+        std::ofstream ofs(sibling.native(), std::ios::binary | std::ios::trunc);
+        ofs << "value=sibling-updated";
+    }
+
+    // Rename replacement of the sibling.
+    {
+        std::ofstream ofs(sibling_tmp.native(), std::ios::binary | std::ios::trunc);
+        ofs << "value=sibling-renamed";
+    }
+    std::error_code rename_ec;
+    ghc::filesystem::rename(sibling_tmp, sibling, rename_ec);
+    REQUIRE_FALSE(rename_ec);
+
+    // A save() to the sibling through the same module family.
+    mmbkpp::app::txtfile<MonitorDoc> sibling_saver;
+    sibling_saver.set_path(sibling);
+    sibling_saver.set_utf8_bom_flag(false);
+    REQUIRE(sibling_saver.save(MonitorDoc{ "sibling-saved" }).ok());
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+    const int count = change_count.load();
+
+    m.stop();
+
+    REQUIRE(count == 0);
 }
