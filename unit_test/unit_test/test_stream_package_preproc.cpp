@@ -22,6 +22,7 @@ struct TestCtx
     std::vector<std::string> received;
     bool   calc_len_fail = false;
     bool   chksum_fail   = false;
+    bool   recv_fail     = false;
     size_t forced_len    = 0; // if > 0 use this length instead of first byte
 };
 
@@ -57,6 +58,8 @@ static mgpp::err s_recv(
     void* ud)
 {
     auto* ctx = static_cast<TestCtx*>(ud);
+    if (ctx->recv_fail)
+        return mgpp::err{ MGEC__ERR };
     ctx->received.emplace_back(
         reinterpret_cast<const char*>(buf.data()), static_cast<size_t>(buf.size()));
     return {};
@@ -1155,4 +1158,176 @@ TEST_CASE("package_preproc - R19: junk before a split head is counted with non-z
         REQUIRE(ctx.received[0] == "AB1234");
         REQUIRE(pp.dropped_bytes() == 1);
     }
+}
+
+// ---------------------------------------------------------------------------
+// R20: error propagation. recv_cb_ returns an error that used to be dropped at
+// both call sites, and poll() used to return success no matter what raw_input()
+// reported for the cached frame it was draining.
+// ---------------------------------------------------------------------------
+static void park_second_frame(TestCtx& ctx, mmbkpp::stream::package_preproc& pp)
+{
+    ctx.forced_len = 6;
+    pp.set_head_match(bv("AB", 2));
+
+    // one call carrying two frames: "AB1234" is delivered right away and
+    // "AB5678" is left in recv_wait_cache_ for poll()
+    auto err = pp.raw_input(bv("AB1234AB5678", 12), k_now);
+    REQUIRE(err.ok());
+    REQUIRE(ctx.received.size() == 1);
+    REQUIRE(ctx.received[0] == "AB1234");
+}
+
+static void drain_polls(mmbkpp::stream::package_preproc& pp)
+{
+    for (int i = 0; i < 3; ++i)
+        REQUIRE(pp.poll(k_now).ok());
+}
+
+TEST_CASE("package_preproc - R20: direct input propagates calc_len failure", "[package_preproc]")
+{
+    TestCtx ctx;
+    ctx.forced_len = 6;
+    ctx.calc_len_fail = true;
+    auto pp = make_pp(ctx);
+    pp.set_head_match(bv("AB", 2));
+
+    auto err = pp.raw_input(bv("AB1234", 6), k_now);
+    REQUIRE(!err.ok());
+    REQUIRE(err.code() == MGEC__ERR);
+    REQUIRE(ctx.received.empty());
+
+    ctx.calc_len_fail = false;
+    err = pp.raw_input(bv("AB5678", 6), k_now);
+    REQUIRE(err.ok());
+    REQUIRE(ctx.received.size() == 1);
+    REQUIRE(ctx.received[0] == "AB5678");
+}
+
+TEST_CASE("package_preproc - R20: direct input propagates chksum failure", "[package_preproc]")
+{
+    TestCtx ctx;
+    ctx.forced_len = 6;
+    ctx.chksum_fail = true;
+    auto pp = make_pp(ctx);
+    pp.set_head_match(bv("AB", 2));
+
+    auto err = pp.raw_input(bv("AB1234", 6), k_now);
+    REQUIRE(!err.ok());
+    REQUIRE(err.code() == MGEC__ERR);
+    REQUIRE(ctx.received.empty());
+
+    ctx.chksum_fail = false;
+    err = pp.raw_input(bv("AB5678", 6), k_now);
+    REQUIRE(err.ok());
+    REQUIRE(ctx.received.size() == 1);
+    REQUIRE(ctx.received[0] == "AB5678");
+}
+
+TEST_CASE("package_preproc - R20: direct input propagates recv_cb failure", "[package_preproc]")
+{
+    TestCtx ctx;
+    ctx.forced_len = 6;
+    ctx.recv_fail = true;
+    auto pp = make_pp(ctx);
+    pp.set_head_match(bv("AB", 2));
+
+    auto err = pp.raw_input(bv("AB1234", 6), k_now);
+    REQUIRE(!err.ok());
+    REQUIRE(err.code() == MGEC__ERR);
+    REQUIRE(ctx.received.empty());
+
+    ctx.recv_fail = false;
+    err = pp.raw_input(bv("AB5678", 6), k_now);
+    REQUIRE(err.ok());
+    REQUIRE(ctx.received.size() == 1);
+    REQUIRE(ctx.received[0] == "AB5678");
+}
+
+TEST_CASE("package_preproc - R20: poll propagates calc_len failure from a cached frame", "[package_preproc]")
+{
+    TestCtx ctx;
+    auto pp = make_pp(ctx);
+    park_second_frame(ctx, pp);
+
+    ctx.calc_len_fail = true;
+    auto err = pp.poll(k_now);
+    REQUIRE(!err.ok());
+    REQUIRE(err.code() == MGEC__ERR);
+
+    // with the failure cleared the next frame must still be processed
+    ctx.calc_len_fail = false;
+    err = pp.raw_input(bv("AB9999", 6), k_now);
+    REQUIRE(err.ok());
+    drain_polls(pp);
+
+    REQUIRE(!ctx.received.empty());
+    REQUIRE(ctx.received.back() == "AB9999");
+}
+
+TEST_CASE("package_preproc - R20: poll propagates chksum failure from a cached frame", "[package_preproc]")
+{
+    TestCtx ctx;
+    auto pp = make_pp(ctx);
+    park_second_frame(ctx, pp);
+
+    ctx.chksum_fail = true;
+    auto err = pp.poll(k_now);
+    REQUIRE(!err.ok());
+    REQUIRE(err.code() == MGEC__ERR);
+
+    ctx.chksum_fail = false;
+    err = pp.raw_input(bv("AB9999", 6), k_now);
+    REQUIRE(err.ok());
+    drain_polls(pp);
+
+    REQUIRE(!ctx.received.empty());
+    REQUIRE(ctx.received.back() == "AB9999");
+}
+
+TEST_CASE("package_preproc - R20: poll propagates recv_cb failure from a cached frame", "[package_preproc]")
+{
+    TestCtx ctx;
+    auto pp = make_pp(ctx);
+    park_second_frame(ctx, pp);
+
+    ctx.recv_fail = true;
+    auto err = pp.poll(k_now);
+    REQUIRE(!err.ok());
+    REQUIRE(err.code() == MGEC__ERR);
+
+    ctx.recv_fail = false;
+    err = pp.raw_input(bv("AB9999", 6), k_now);
+    REQUIRE(err.ok());
+    drain_polls(pp);
+
+    REQUIRE(!ctx.received.empty());
+    REQUIRE(ctx.received.back() == "AB9999");
+}
+
+TEST_CASE("package_preproc - R20: recv_curr_cache_ completion propagates recv_cb failure", "[package_preproc]")
+{
+    TestCtx ctx;
+    ctx.forced_len = 6;
+    auto pp = make_pp(ctx);
+    pp.set_head_match(bv("AB", 2));
+    pp.set_min_limit_package_size(2);
+
+    // first byte is parked in recv_curr_cache_, second call completes the frame
+    auto err = pp.raw_input(bv("A", 1), k_now);
+    REQUIRE(err.ok());
+    REQUIRE(ctx.received.empty());
+
+    ctx.recv_fail = true;
+    err = pp.raw_input(bv("B1234", 5), k_now);
+    REQUIRE(!err.ok());
+    REQUIRE(err.code() == MGEC__ERR);
+
+    ctx.recv_fail = false;
+    err = pp.raw_input(bv("AB5678", 6), k_now);
+    REQUIRE(err.ok());
+    drain_polls(pp);
+
+    REQUIRE(!ctx.received.empty());
+    REQUIRE(ctx.received.back() == "AB5678");
 }

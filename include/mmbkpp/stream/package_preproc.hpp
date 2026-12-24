@@ -108,6 +108,10 @@ namespace stream {
         }
 
         mmint_t   poll_check(mgu_timestamp_t _now) const;
+        //! Drains one pending frame from recv_wait_cache_. Returns the first
+        //! error reported while parsing it (length, checksum or recv callback);
+        //! a rejected frame is consumed, while buffered bytes that could not
+        //! even be sized are kept for a retry or clear_recv_cache().
         mgpp::err poll(mgu_timestamp_t _now);
 
     private:
@@ -164,7 +168,21 @@ namespace stream {
                 auto err = raw_input_part(recv_wait_cache_, _now, &offset);
 
                 if (err && err != mgpp::make_err_cond(MGEC__AGAIN, mgpp::get_genrc_err_cat()))
+                {
+                    // Bytes of the rejected frame that were already consumed
+                    // (checksum or recv callback error) are dropped here so
+                    // they are not validated and delivered again; a length
+                    // error leaves offset == 0 and keeps the pending bytes
+                    // until the caller retries or clear_recv_cache().
+                    if (offset > 0)
+                    {
+                        const mmint_t drop = (offset < recv_wait_cache_.size())
+                                           ? offset
+                                           : recv_wait_cache_.size();
+                        recv_wait_cache_.remove(0, drop);
+                    }
                     return err;
+                }
 
                 if (err.ok())
                 {
@@ -311,11 +329,11 @@ namespace stream {
                 return err;
             }
 
-            recv_cb_(memepp::buffer_view{ _buf.data(), mmint_t(calc_len) }, this, userdata_);
+            err = recv_cb_(memepp::buffer_view{ _buf.data(), mmint_t(calc_len) }, this, userdata_);
             *_offset = calc_len;
             if (recv_wait_timer_.is_start())
                 recv_wait_timer_.cancel();
-            return 0;
+            return err;
         }
         else {
             // Bytes already collected for the current frame live in
@@ -428,11 +446,18 @@ namespace stream {
             mgpp::err err;
             size_t calc_len = 0;
             err = calc_len_cb_(recv_curr_cache_, wait, &calc_len, userdata_);
-            if (err)
+            if (err) {
+                // Length unknown: keep the collected prefix and report how
+                // much of _buf already went into it, so a buffered caller can
+                // drop exactly those bytes; the rest stays for a retry.
+                *_offset = consumed;
                 return err;
+            }
 
-            if (calc_len > max_limit_package_size())
+            if (calc_len > max_limit_package_size()) {
+                *_offset = consumed;
                 return MGEC__PROTO;
+            }
 
             if (recv_curr_cache_.size() + wait.size() < mmint_t(calc_len)) {
                 if (!wait.empty())
@@ -450,16 +475,21 @@ namespace stream {
             err = chksum_succ_cb_(
                 memepp::buffer_view{ recv_curr_cache_.data(), mmint_t(calc_len) }, userdata_);
             if (err) {
+                // The frame is complete but invalid: consume it so the same
+                // bytes are not checked again, and report the error.
+                recv_curr_cache_.clear();
                 *_offset = consumed + diff;
+                if (recv_wait_timer_.is_start())
+                    recv_wait_timer_.cancel();
                 return err;
             }
 
-            recv_cb_(recv_curr_cache_, this, userdata_);
+            err = recv_cb_(recv_curr_cache_, this, userdata_);
             recv_curr_cache_.clear();
             *_offset = consumed + diff;
             if (recv_wait_timer_.is_start())
                 recv_wait_timer_.cancel();
-            return 0;
+            return err;
         }
         return 0;
     }
@@ -477,13 +507,12 @@ namespace stream {
 
     inline mgpp::err package_preproc::poll(mgu_timestamp_t _now)
     {
+        mgpp::err err;
         if (!recv_wait_cache_.empty())
-        {
-            raw_input({}, _now);
-        }
-        
+            err = raw_input({}, _now);
+
         recv_wait_timer_.timing(_now);
-        return {};
+        return err;
     }
 
 };
