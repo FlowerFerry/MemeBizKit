@@ -6,8 +6,11 @@
 #include <memepp/string.hpp>
 #include <memepp/hash/std/hash.hpp>
 
+#include <functional>
+#include <memory>
 #include <unordered_set>
 #include <unordered_map>
+#include <utility>
 
 namespace std {
     template<>
@@ -23,23 +26,41 @@ namespace std {
 namespace mmbkpp {
 namespace container {
 
+    //! Generic hash for std::pair keys built from the std::hash of each member.
+    //! Used by dkhmap for the primary map and the auxiliary key set by default.
+    template<typename _FKty, typename _SKty>
+    struct pair_hash
+    {
+        inline std::size_t operator()(const std::pair<_FKty, _SKty>& _key) const
+        {
+            const std::size_t h1 = std::hash<_FKty>()(_key.first);
+            const std::size_t h2 = std::hash<_SKty>()(_key.second);
+            return h1 ^ (h2 + 0x9e3779b9u + (h1 << 6) + (h1 >> 2));
+        }
+    };
+
     //! 这个类可以看作是一个“二级树形结构”，也就是常说的“嵌套 map”或“二级哈希表”结构，
     //! 只不过用 pair 作为主键，辅以 first-key 到所有 pair 的辅助索引。
     template<
         typename _FKty, 
         typename _SKty, 
         typename _Value,
-        typename _MHash = std::hash<std::pair<_FKty, _SKty>>,
+        typename _MHash = pair_hash<_FKty, _SKty>,
         typename _FHash = std::hash<_FKty>,
         typename _MAlloc = std::allocator<std::pair<const std::pair<_FKty, _SKty>, _Value>>,
-        typename _FAlloc = std::allocator<std::pair<const _FKty, std::unordered_set<std::pair<_FKty, _SKty>>>>
+        typename _FAlloc = std::allocator<std::pair<const _FKty, std::unordered_set<std::pair<_FKty, _SKty>, pair_hash<_FKty, _SKty>>>>
     >
     class dkhmap 
     {
     public:
         using key_type = std::pair<_FKty, _SKty>;
+        using key_set_type = std::unordered_set<key_type, _MHash>;
         using map_type = std::unordered_map<key_type, _Value, _MHash, std::equal_to<key_type>, _MAlloc>;
-        using fkm_type = std::unordered_map<_FKty, std::unordered_set<key_type>, _FHash, std::equal_to<_FKty>, _FAlloc>;
+        // The auxiliary set stores key_type as well, so it must hash with _MHash.
+        // _FAlloc is rebound to the actual fkm value_type because the set type
+        // depends on _MHash and may differ from the default template argument.
+        using fkm_alloc_type = typename std::allocator_traits<_FAlloc>::template rebind_alloc<std::pair<const _FKty, key_set_type>>;
+        using fkm_type = std::unordered_map<_FKty, key_set_type, _FHash, std::equal_to<_FKty>, fkm_alloc_type>;
         using iterator = typename map_type::iterator;
         using const_iterator = typename map_type::const_iterator;
 
