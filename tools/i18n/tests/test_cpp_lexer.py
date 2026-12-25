@@ -37,16 +37,27 @@ class DynamicCallTests(unittest.TestCase):
         self.assertEqual(stats.calls, 0)
         self.assertEqual(entries, {})
 
-    def test_dynamic_literal_after_runtime_tag_does_not_crash(self):
+    def test_literal_after_runtime_tag_is_extracted(self):
+        # 2-argument tr is tr(tag, msgid): an identifier or expression in the
+        # tag slot does not make a literal msgid a dynamic call.
+        stats, entries = self.extract('void f() { tr(lang, "Open"); }\n')
+        self.assertEqual(stats.calls, 1)
+        self.assertEqual(stats.dynamic, [])
+        (ctx, msgid, plural), entry = next(iter(entries.items()))
+        self.assertEqual((ctx, msgid, plural), ("", b"Open", None))
+        self.assertEqual(entry.refs, [("case.cpp", 1)])
+
+    def test_dynamic_call_with_literal_after_runtime_tag_does_not_crash(self):
         # Regression: snippet is already decoded by _decode(). Decoding it a
         # second time raised AttributeError and aborted the whole extract.
-        stats, entries = self.extract('void f() { tr(lang, "Open"); }\n')
+        stats, entries = self.extract(
+            'void f() { tr_ctx(lang, ctx, "Open"); }\n')
         self.assertEqual(len(stats.dynamic), 1)
         path, line, snippet = stats.dynamic[0]
         self.assertEqual(path, "case.cpp")
         self.assertEqual(line, 1)
         self.assertIsInstance(snippet, str)
-        self.assertIn('tr(lang,"Open")', snippet)
+        self.assertIn('tr_ctx(lang,ctx,"Open")', snippet)
         self.assertEqual(stats.calls, 0)
         self.assertEqual(entries, {})
 

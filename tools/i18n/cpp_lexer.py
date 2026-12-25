@@ -338,23 +338,35 @@ def _literal_of(seg):
     return bytes(out) if saw_str else None
 
 
-def _is_tag_arg(seg):
-    """Return True when the argument looks like a locale tag (make_tag(...))."""
-    if not seg:
-        return False
-    if seg[0].kind != IDENT:
-        return False
-    name = seg[0].value
-    # make_tag("zh-CN") / T("zh-CN") / tag_t::parse_from(...)
-    if len(seg) >= 2 and seg[1].is_punct(b"("):
-        return True
-    # A bare tag variable
-    if name in ("tag_t",):
-        return True
-    return False
-
-
 _DECL_HINTS = (b"&", b"*", b"::")
+
+# Public API overload layouts from include/mmbkpp/i18n/catalog.h.  The
+# argument positions are fixed by function family and argument count:
+#   tr        (msgid)                                | (tag, msgid)
+#   tr_ctx    (ctx, msgid)                           | (tag, ctx, msgid)
+#   tr_n      (msgid, plural, n)                     | (tag, msgid, plural, n)
+#   tr_ctx_n  (ctx, msgid, plural, n)                | (tag, ctx, msgid, plural, n)
+# "tag" and "n" may be arbitrary expressions; "ctx", "msgid" and "plural"
+# must be literal strings -- otherwise the call cannot be parsed reliably
+# and is kept in the dynamic-call diagnostics (never guessed into an entry).
+_OVERLOAD_LAYOUTS = {
+    "tr": {
+        1: ("msgid",),
+        2: ("tag", "msgid"),
+    },
+    "tr_ctx": {
+        2: ("ctx", "msgid"),
+        3: ("tag", "ctx", "msgid"),
+    },
+    "tr_n": {
+        3: ("msgid", "plural", "n"),
+        4: ("tag", "msgid", "plural", "n"),
+    },
+    "tr_ctx_n": {
+        4: ("ctx", "msgid", "plural", "n"),
+        5: ("tag", "ctx", "msgid", "plural", "n"),
+    },
+}
 
 
 def _looks_like_declaration(seg):
@@ -411,9 +423,22 @@ def _decode(b):
 
 
 def extract_from_tokens(toks, relpath, funcs, entries, stats):
-    """Find translation calls in a token stream."""
+    """Find translation calls in a token stream.
+
+    Overload layouts follow the public API in catalog.h and are selected by
+    function family + argument count (see _OVERLOAD_LAYOUTS).  The tag and
+    count arguments may be arbitrary expressions; ctx, msgid and
+    msgid_plural must be literal strings.  Any call that matches no known
+    layout or has a non-literal required field is recorded in stats.dynamic
+    instead of producing a possibly wrong entry.
+    """
     n = len(toks)
     i = 0
+
+    def record_dynamic(close_idx):
+        snippet = _decode(b"".join(x.raw for x in toks[i:close_idx + 1]))[:120]
+        stats.dynamic.append((relpath, toks[i].line, snippet))
+
     while i < n:
         t = toks[i]
         if t.kind != IDENT or t.value not in funcs:
@@ -435,63 +460,53 @@ def extract_from_tokens(toks, relpath, funcs, entries, stats):
 
         # Rule out definitions and declarations: no string literal at all in the
         # argument list means this cannot be a translation call.
-        has_literal = any(_literal_of(a) is not None for a in args)
-        if not has_literal:
-            # ...unless it is a declaration (const / & / :: present)
-            is_decl = False
-            for arg_idx in range(len(args)):
-                if _looks_like_declaration(args[arg_idx]):
-                    is_decl = True
-                    break
-            
-            if not is_decl and args:
-                # Not a declaration, so it is a run-time (dynamic) call: record it.
-                snippet = _decode(b"".join(x.raw for x in toks[i:close_idx + 1]))[:120]
-                stats.dynamic.append((relpath, t.line, snippet))
-            
+        if not any(_literal_of(a) is not None for a in args):
+            if args and not any(_looks_like_declaration(a) for a in args):
+                record_dynamic(close_idx)
             i = close_idx + 1
             continue
 
         fname = t.value
-        has_tag = len(args) >= 2 and _is_tag_arg(args[0])
-        base = 1 if has_tag else 0
+        if fname.endswith("_ctx_n"):
+            family = "tr_ctx_n"
+        elif fname.endswith("_ctx"):
+            family = "tr_ctx"
+        elif fname.endswith("_n"):
+            family = "tr_n"
+        else:
+            family = "tr"
 
-        def lit(k):
-            if k < len(args):
-                return _literal_of(args[k])
-            return None
+        layout = _OVERLOAD_LAYOUTS[family].get(len(args))
+        if layout is None:
+            # No overload takes this many arguments: cannot be resolved
+            # reliably, keep the dynamic-call diagnostic.
+            record_dynamic(close_idx)
+            i = close_idx + 1
+            continue
 
         ctx = b""
         msgid = None
         plural = None
+        ok = True
+        for slot, arg in zip(layout, args):
+            if slot in ("tag", "n"):
+                continue  # tag and count may be arbitrary expressions
+            value = _literal_of(arg)
+            if value is None:
+                ok = False
+                break
+            if slot == "ctx":
+                ctx = value
+            elif slot == "msgid":
+                msgid = value
+            else:  # "plural"
+                plural = value
 
-        if fname.endswith("_ctx_n"):
-            ctx = lit(base) or b""
-            msgid = lit(base + 1)
-            plural = lit(base + 2)
-        elif fname.endswith("_ctx"):
-            ctx = lit(base) or b""
-            msgid = lit(base + 1)
-        elif fname.endswith("_n"):
-            msgid = lit(base)
-            plural = lit(base + 1)
-        else:
-            msgid = lit(base)
-
-        if msgid is None:
-            # There is a literal but not in the msgid slot (for example the tag is
-            # a literal and msgid is a variable). Skip declarations, record the rest.
-            is_decl = False
-            for arg_idx in range(len(args)):
-                if _looks_like_declaration(args[arg_idx]):
-                    is_decl = True
-                    break
-            
-            if not is_decl:
-                # Not a declaration, so it is a run-time (dynamic) call: record it.
-                snippet = _decode(b"".join(x.raw for x in toks[i:close_idx + 1]))[:120]
-                stats.dynamic.append((relpath, t.line, snippet))
-            
+        if not ok or msgid is None:
+            # There is a literal but not in the right slot, or a required slot
+            # holds a variable.  Skip declarations, record the rest as dynamic.
+            if not any(_looks_like_declaration(a) for a in args):
+                record_dynamic(close_idx)
             i = close_idx + 1
             continue
 
