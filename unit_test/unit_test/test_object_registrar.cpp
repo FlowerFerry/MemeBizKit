@@ -46,3 +46,46 @@ TEST_CASE("object_registrar - 注册不同 base 类型的服务", "[object_regis
     REQUIRE(svc != nullptr);
     REQUIRE(svc->version() == 1);
 }
+
+// ============================================================================
+// R22: registrar constructed while the factory is creating an object
+// ============================================================================
+
+namespace {
+
+struct IR22Host
+{
+    virtual ~IR22Host() = default;
+    virtual int id() const = 0;
+};
+
+struct R22Sub : IR22Host
+{
+    int id() const override { return 7; }
+};
+
+// Its registrar member registers another type while this object is being
+// constructed inside object_factory::create().
+struct R22Host : IR22Host
+{
+    mmbkpp::app::object_registrar<IR22Host, R22Sub> sub_reg{"r22_sub"};
+    int id() const override { return 8; }
+};
+
+using R22HostFactory = mmbkpp::app::object_factory<IR22Host>;
+
+} // namespace
+
+TEST_CASE("object_registrar - R22: registrar constructed inside an object constructor completes", "[object_registrar]")
+{
+    mmbkpp::app::object_registrar<IR22Host, R22Host> host_reg("r22_host");
+
+    auto host = R22HostFactory::instance().create("r22_host");
+    REQUIRE(host != nullptr);
+    REQUIRE(host->id() == 8);
+
+    // the nested registration performed inside R22Host's constructor took effect
+    auto sub = R22HostFactory::instance().create("r22_sub");
+    REQUIRE(sub != nullptr);
+    REQUIRE(sub->id() == 7);
+}

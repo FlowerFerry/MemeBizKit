@@ -136,3 +136,113 @@ TEST_CASE("object_factory - 多个 key 各自产生对应类型", "[object_facto
     REQUIRE(car->speed()  == 100);
     REQUIRE(bike->speed() == 20);
 }
+
+// ============================================================================
+// R22: object_factory must not hold its mutex while the user creator runs
+// ============================================================================
+
+namespace {
+
+struct IR22Nested
+{
+    virtual ~IR22Nested() = default;
+    virtual int value() const = 0;
+};
+
+struct R22Leaf : IR22Nested
+{
+    int value() const override { return 1; }
+};
+
+using R22NestedFactory = mmbkpp::app::object_factory<IR22Nested>;
+
+// Constructor creates another registered object through the same factory.
+struct R22Composite : IR22Nested
+{
+    std::shared_ptr<IR22Nested> inner;
+
+    R22Composite()
+    {
+        inner = R22NestedFactory::instance().create("r22_nested_leaf");
+    }
+
+    int value() const override { return inner ? 10 + inner->value() : -1; }
+};
+
+struct IR22Lifecycle
+{
+    virtual ~IR22Lifecycle() = default;
+    virtual int tag() const = 0;
+};
+
+struct R22Tagged : IR22Lifecycle
+{
+    explicit R22Tagged(int _tag) : tag_(_tag) {}
+    int tag() const override { return tag_; }
+    int tag_;
+};
+
+using R22LifecycleFactory = mmbkpp::app::object_factory<IR22Lifecycle>;
+
+} // namespace
+
+TEST_CASE("object_factory - R22: nested create inside constructor completes", "[object_factory]")
+{
+    static std::atomic<int> leaf_destroyed{0};
+    static std::atomic<int> composite_destroyed{0};
+
+    R22NestedFactory::instance().regi(
+        "r22_nested_leaf",
+        [](void*) -> IR22Nested* { return new R22Leaf(); },
+        [](IR22Nested* p, void*) { ++leaf_destroyed; delete static_cast<R22Leaf*>(p); });
+    R22NestedFactory::instance().regi(
+        "r22_nested_composite",
+        [](void*) -> IR22Nested* { return new R22Composite(); },
+        [](IR22Nested* p, void*) { ++composite_destroyed; delete static_cast<R22Composite*>(p); });
+
+    auto obj = R22NestedFactory::instance().create("r22_nested_composite");
+    REQUIRE(obj != nullptr);
+    REQUIRE(obj->value() == 11); // 10 + the inner leaf's 1: the nested create returned an object
+
+    obj.reset();
+    REQUIRE(composite_destroyed.load() == 1);
+    REQUIRE(leaf_destroyed.load() == 1);
+}
+
+TEST_CASE("object_factory - R22: duplicate registration, user_data and destroyer semantics unchanged", "[object_factory]")
+{
+    static std::atomic<int> destroyed{0};
+    static std::atomic<int> destroyer_saw_token{0};
+    int token = 42;
+
+    // create() passes the registered user_data to the creator ...
+    R22LifecycleFactory::instance().regi(
+        "r22_lifecycle",
+        [](void* u) -> IR22Lifecycle* { return new R22Tagged(*static_cast<int*>(u)); },
+        [](IR22Lifecycle* p, void* u) {
+            if (*static_cast<int*>(u) == 42)
+                ++destroyer_saw_token;
+            ++destroyed;
+            delete static_cast<R22Tagged*>(p);
+        },
+        &token);
+
+    // ... a second registration for the same key is still ignored ...
+    R22LifecycleFactory::instance().regi(
+        "r22_lifecycle",
+        [](void*) -> IR22Lifecycle* { return new R22Tagged(99); },
+        [](IR22Lifecycle* p, void*) { delete static_cast<R22Tagged*>(p); });
+
+    auto first = R22LifecycleFactory::instance().create("r22_lifecycle");
+    REQUIRE(first != nullptr);
+    REQUIRE(first->tag() == 42);
+
+    // ... and an object created before unregi is still destroyed by the
+    // destroyer together with the original user_data.
+    R22LifecycleFactory::instance().unregi("r22_lifecycle");
+    REQUIRE(R22LifecycleFactory::instance().create("r22_lifecycle") == nullptr);
+
+    first.reset();
+    REQUIRE(destroyed.load() == 1);
+    REQUIRE(destroyer_saw_token.load() == 1);
+}
