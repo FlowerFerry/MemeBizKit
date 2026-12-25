@@ -94,6 +94,80 @@ def _is_excluded(rel_path, patterns):
     return False
 
 
+# ---------------------------------------------------------------------------
+# Translation key conflict detection (R27)
+# ---------------------------------------------------------------------------
+#
+# The runtime catalog in db_writer.py is keyed by (lang, ctx, msgid): a
+# plural entry (msgid_plural + msgstr[N]) and a singular entry with the same
+# ctx and msgid are the SAME key, not two entries.  Extraction and PO
+# processing therefore reject input where one (ctx, msgid) carries different
+# plural definitions (singular vs plural, or two different msgid_plural
+# strings) before any file or database is written.
+
+
+def _format_key_conflict(ctx, msgid, variants):
+    """variants: sorted list of (msgid_plural or None, [location strings])."""
+    parts = []
+    for plural, locs in variants:
+        what = "singular" if plural is None else f'plural "{plural}"'
+        where = ", ".join(sorted(set(locs))) if locs else "<unknown location>"
+        parts.append(f"{what} at {where}")
+    ctx_text = f' (ctx "{ctx}")' if ctx else ""
+    return (f'Error: translation key conflict for msgid "{msgid}"{ctx_text}: '
+            + "; ".join(parts)
+            + ". The runtime catalog stores one entry per ctx + msgid; "
+              "use a distinct msgctxt to keep different meanings apart.")
+
+
+def find_key_conflicts(records):
+    """Return formatted conflict errors when records share the runtime
+    catalog key (ctx, msgid) but disagree on their plural definition.
+
+    records: iterable of (ctx, msgid, msgid_plural, [location strings]).
+    Output is order independent: groups, variants and locations are sorted,
+    so swapping the input entry order yields identical diagnostics.
+    """
+    groups = {}
+    for ctx, msgid, plural, locs in records:
+        groups.setdefault((ctx, msgid), {}).setdefault(plural, []).extend(locs)
+    errors = []
+    for ctx, msgid in sorted(groups):
+        variants = groups[(ctx, msgid)]
+        if len(variants) <= 1:
+            continue
+        ordered = sorted(variants.items(),
+                         key=lambda kv: (kv[0] is not None, kv[0] or ""))
+        errors.append(_format_key_conflict(ctx, msgid, ordered))
+    return errors
+
+
+def _entry_text(value):
+    if isinstance(value, bytes):
+        return value.decode("utf-8", "replace")
+    return value
+
+
+def _extracted_records(entries):
+    for e in entries.values():
+        plural = None if e.msgid_plural is None else _entry_text(e.msgid_plural)
+        yield (e.ctx, _entry_text(e.msgid), plural,
+               [f"{path}:{line}" for path, line in e.refs])
+
+
+def _po_entry_records(po_path, entries):
+    for e in entries:
+        if e.is_header:
+            continue
+        if e.locations:
+            locs = [f"{path}:{line}" for path, line in e.locations]
+        elif e.line:
+            locs = [f"{po_path}:{e.line}"]
+        else:
+            locs = []
+        yield (e.ctx, e.msgid, e.msgid_plural, locs)
+
+
 def collect_files(config, base_dir="."):
     """Collect source files to scan."""
 
@@ -162,6 +236,16 @@ def cmd_extract(args):
         funcs = set(config["functions"])
         scan_file(fpath, relpath, funcs, entries, stats)
 
+    # R27: the runtime catalog keys entries by (ctx, msgid) only, so two
+    # extraction keys that share ctx+msgid but disagree on the plural shape
+    # (singular vs plural, or different msgid_plural) would overwrite each
+    # other in the database.  Refuse to emit an ambiguous .pot instead.
+    conflicts = find_key_conflicts(_extracted_records(entries))
+    if conflicts:
+        for message in conflicts:
+            print(message, file=sys.stderr)
+        return 1
+
     # Generate PO entries
     po_entries = []
     for entry in entries.values():
@@ -210,9 +294,25 @@ def cmd_import(args):
         print(f"Error: PO file not found: {args.po}", file=sys.stderr)
         return 1
 
-    po_entries = read_po(args.po)
+    # Parse errors abort here, before write_entries() is ever called, so a
+    # malformed PO never modifies the existing database (even with --prune).
+    try:
+        po_entries = read_po(args.po)
+    except ValueError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
     if not po_entries:
         print("Error: PO file is empty", file=sys.stderr)
+        return 1
+
+    # R27: the database is keyed by (lang, ctx, msgid) -- msgid_plural is not
+    # part of the key.  Two entries sharing ctx+msgid but defining different
+    # plural shapes would make the result depend on entry order, so reject
+    # them before touching the database.
+    conflicts = find_key_conflicts(_po_entry_records(args.po, po_entries))
+    if conflicts:
+        for message in conflicts:
+            print(message, file=sys.stderr)
         return 1
 
     # Get language from PO header
@@ -286,9 +386,24 @@ def cmd_check(args):
         print(f"Error: PO file not found: {args.po}", file=sys.stderr)
         return 1
 
-    po_entries = read_po(args.po)
+    # Parse errors abort here, before write_entries() is ever called, so a
+    # malformed PO never modifies the existing database (even with --prune).
+    try:
+        po_entries = read_po(args.po)
+    except ValueError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
     if not po_entries:
         print("Error: PO file is empty", file=sys.stderr)
+        return 1
+
+    # R27: same runtime-key rule as import -- report conflicting singular /
+    # plural definitions for one ctx+msgid with the same diagnostics no
+    # matter which entry comes first in the PO file.
+    conflicts = find_key_conflicts(_po_entry_records(args.po, po_entries))
+    if conflicts:
+        for message in conflicts:
+            print(message, file=sys.stderr)
         return 1
 
     header = get_header(po_entries)

@@ -91,8 +91,15 @@ def write_entries(db_path, lang, entries, plural_rule="", verbose=False, prune=F
 
     entries: [(ctx, msgid, {form: msgstr})]. An empty forms dict removes the
     old rows for that key (retraction / incomplete translation).
+    Rows are keyed by (lang, ctx, msgid, form); msgid_plural is not stored,
+    so one (ctx, msgid) can only carry one plural shape.  Callers must reject
+    conflicting plural definitions for the same ctx+msgid before calling this
+    function (see i18n_tool.find_key_conflicts).
     prune: delete rows for this language whose (ctx, msgid) is absent from
-    entries.
+    entries.  Because prune deletes based on the supplied key set, callers
+    must pass entries from a complete, error-free PO parse; the CLI aborts
+    before calling this function when the PO cannot be parsed, so a parse
+    error never triggers prune.
 
     Returns (written entries, skipped entries, removed entries, pruned rows).
     """
