@@ -564,7 +564,7 @@ protected:
  * @note The _opts.raw().MQTTVersion is used to initialise conn_opts_ and
  *       disconn_opts_ with the correct struct_version for MQTT v3 vs v5.
  */
-uvbasic_client::uvbasic_client(const create_native_options& _opts)
+inline uvbasic_client::uvbasic_client(const create_native_options& _opts)
     : native_cli_(nullptr)
     , create_opts_(_opts)
     , conn_opts_(_opts.raw().MQTTVersion)
@@ -601,7 +601,7 @@ uvbasic_client::uvbasic_client(const create_native_options& _opts)
  *
  * @see destroy_request(), on_destroy()
  */
-uvbasic_client::~uvbasic_client()
+inline uvbasic_client::~uvbasic_client()
 {
 }
 

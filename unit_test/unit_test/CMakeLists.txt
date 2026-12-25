@@ -69,6 +69,15 @@ if(NOT catch2_POPULATED)
     endif()
 endif()
 
+# R32: the sibling container test projects added by unit_test/CMakeLists.txt
+# link Catch2::Catch2; expose the fetched header-only Catch2 through that
+# namespaced target (GLOBAL so it is visible outside this directory).
+if(NOT TARGET Catch2::Catch2)
+    add_library(Catch2::Catch2 INTERFACE IMPORTED GLOBAL)
+    set_target_properties(Catch2::Catch2 PROPERTIES
+        INTERFACE_INCLUDE_DIRECTORIES "${catch2_SOURCE_DIR}/single_include")
+endif()
+
 # ---------------------------------------------------------------------------
 # MemeString (compiled library: provides mego/, megopp/, memepp/ headers)
 # ---------------------------------------------------------------------------
@@ -311,6 +320,8 @@ set(SRC_FILES
     test_mkhmap.cpp
     test_dkhmap.cpp
     test_paho_async_client.cpp
+    test_public_header_linkage_a.cpp
+    test_public_header_linkage_b.cpp
 )
 
 add_executable(${PROJECT_NAME} ${SRC_FILES})
@@ -415,3 +426,51 @@ add_custom_command(
         $<TARGET_FILE_DIR:test_lmdb_id_mapper_read_lifetime>
 )
 add_test(NAME test_lmdb_id_mapper_read_lifetime COMMAND test_lmdb_id_mapper_read_lifetime)
+
+# R32: isolated SQLite lifecycle tests get their own executable/CTest entry.
+# They always work inside temporary directories, unlike the legacy
+# unit_test/sqlite3_sequence/sqlite3_sequence.cpp draft which touches the
+# program directory.
+add_executable(test_sqlite3_sequence_lifecycle
+    main.cpp
+    test_sqlite3_sequence_lifecycle.cpp
+)
+target_compile_features(test_sqlite3_sequence_lifecycle PRIVATE cxx_std_17)
+target_compile_definitions(test_sqlite3_sequence_lifecycle PRIVATE
+    FMT_HEADER_ONLY
+    UVW_AS_LIB
+    MMBKPP_LMDB_TEST_FAULTS
+)
+if(MSVC)
+    target_compile_options(test_sqlite3_sequence_lifecycle PRIVATE /utf-8)
+endif()
+
+target_include_directories(test_sqlite3_sequence_lifecycle PRIVATE
+    ${catch2_SOURCE_DIR}/single_include
+    ${memestring_SOURCE_DIR}/include
+    ${memeutils_SOURCE_DIR}/include
+    ${quickcpplib_SOURCE_DIR}/include
+    ${outcome_SOURCE_DIR}/include
+    ${ghcfilesystem_SOURCE_DIR}/include
+    ${fmt_SOURCE_DIR}/include
+    ${libuv_SOURCE_DIR}/include
+    ${uvw_SOURCE_DIR}/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../include
+)
+target_link_libraries(test_sqlite3_sequence_lifecycle PRIVATE
+    ${MEMESTRING_PROJECT_NAME}
+    uvw_impl
+    sqlite3_amalg
+    lmdb_amalg
+)
+set_target_properties(test_sqlite3_sequence_lifecycle PROPERTIES
+    BUILD_WITH_INSTALL_RPATH TRUE
+    INSTALL_RPATH "$ORIGIN"
+)
+add_custom_command(
+    TARGET test_sqlite3_sequence_lifecycle POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        $<TARGET_FILE:${MEMESTRING_PROJECT_NAME}>
+        $<TARGET_FILE_DIR:test_sqlite3_sequence_lifecycle>
+)
+add_test(NAME test_sqlite3_sequence_lifecycle COMMAND test_sqlite3_sequence_lifecycle)
