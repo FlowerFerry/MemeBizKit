@@ -308,6 +308,7 @@ set(SRC_FILES
     test_sqlite3_sequence_files.cpp
     test_sqlite3_sequence_linkage.cpp
     test_lmdb_group_linkage.cpp
+    test_mkhmap.cpp
 )
 
 add_executable(${PROJECT_NAME} ${SRC_FILES})

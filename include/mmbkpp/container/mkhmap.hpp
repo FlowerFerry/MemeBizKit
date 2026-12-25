@@ -2,8 +2,13 @@
 #ifndef MMBKPP_CONTAINER_MKHMAP_HPP_INCLUDED
 #define MMBKPP_CONTAINER_MKHMAP_HPP_INCLUDED
 
-#include <unordered_map>
+#include <cstddef>
+#include <iterator>
+#include <memory>
+#include <optional>
 #include <tuple>
+#include <type_traits>
+#include <unordered_map>
 
 namespace mmbkpp {
 namespace container {
@@ -215,10 +220,100 @@ namespace container {
     template<template<typename...> typename _THashMap, typename _TValue, typename _TLayer, typename... _TLayers>
     struct mk_layered_hmap
     {
-        using map_tuple_type = typename mk_map_tuple<_THashMap, _TValue, sizeof...(_TLayers), _TLayer, _TLayers...>::type;
-        
-        using iterator = typename mk_map_tuple<_THashMap, _TValue, 0, _TLayer, _TLayers...>::map_type::iterator;
-        using const_iterator = typename mk_map_tuple<_THashMap, _TValue, 0, _TLayer, _TLayers...>::map_type::const_iterator;
+        using value_ptr_t = std::shared_ptr<_TValue>;
+
+        using map_tuple_type = typename mk_map_tuple<_THashMap, value_ptr_t, sizeof...(_TLayers), _TLayer, _TLayers...>::type;
+
+        // One shared _TValue record is owned by the maps through value_ptr_t;
+        // every index map only stores its own key plus a pointer to that same
+        // record. The iterator unwraps the shared record so that reading or
+        // writing it->second through any index sees the same object.
+        template <size_t _Index, bool _IsConst>
+        class mk_map_iterator
+        {
+        public:
+            using map_type = typename mk_map_tuple<_THashMap, value_ptr_t, _Index, _TLayer, _TLayers...>::map_type;
+            using base_iterator = std::conditional_t<_IsConst, typename map_type::const_iterator, typename map_type::iterator>;
+
+            using key_type = typename map_type::key_type;
+            using mapped_type = _TValue;
+            using mapped_ref = std::conditional_t<_IsConst, const _TValue&, _TValue&>;
+            using iterator_category = std::forward_iterator_tag;
+            using difference_type = std::ptrdiff_t;
+
+            struct value_proxy
+            {
+                value_proxy(const key_type& _key, mapped_ref _value)
+                    : first(_key), second(_value)
+                {
+                }
+
+                const key_type& first;
+                mapped_ref second;
+            };
+            using reference = value_proxy;
+            using pointer = const value_proxy*;
+
+            mk_map_iterator() = default;
+            explicit mk_map_iterator(base_iterator _it) : it_(_it) {}
+
+            template <bool _OtherConst, typename = std::enable_if_t<_IsConst && !_OtherConst>>
+            mk_map_iterator(const mk_map_iterator<_Index, _OtherConst>& _other) : it_(_other.base())
+            {
+            }
+
+            mk_map_iterator(const mk_map_iterator& _other) : it_(_other.it_) {}
+            mk_map_iterator& operator=(const mk_map_iterator& _other)
+            {
+                it_ = _other.it_;
+                return *this;
+            }
+
+            inline base_iterator base() const noexcept { return it_; }
+
+            inline value_proxy operator*() const
+            {
+                return value_proxy{ it_->first, *it_->second };
+            }
+
+            inline const value_proxy* operator->() const
+            {
+                cache_.emplace(it_->first, *it_->second);
+                return &cache_.value();
+            }
+
+            inline mk_map_iterator& operator++()
+            {
+                ++it_;
+                return *this;
+            }
+
+            inline mk_map_iterator operator++(int)
+            {
+                mk_map_iterator _old(*this);
+                ++it_;
+                return _old;
+            }
+
+            template <bool _OtherConst>
+            inline bool operator==(const mk_map_iterator<_Index, _OtherConst>& _other) const noexcept
+            {
+                return it_ == _other.base();
+            }
+
+            template <bool _OtherConst>
+            inline bool operator!=(const mk_map_iterator<_Index, _OtherConst>& _other) const noexcept
+            {
+                return it_ != _other.base();
+            }
+
+        private:
+            base_iterator it_{};
+            mutable std::optional<value_proxy> cache_;
+        };
+
+        using iterator = mk_map_iterator<0, false>;
+        using const_iterator = mk_map_iterator<0, true>;
 
         inline bool empty() const noexcept
         {
@@ -230,120 +325,103 @@ namespace container {
             return std::get<0>(maps_).size();
         }
 
-        template<size_t _Index>
-        inline typename mk_map_tuple<_THashMap, _TValue, _Index, _TLayer, _TLayers...>::map_type::iterator
+        template <size_t _Index>
+        inline mk_map_iterator<_Index, false>
             find(const typename mk_nth_helper<_Index, _TLayer, _TLayers...>::type::key_type& _key)
         {
-            return std::get<_Index>(maps_).find(_key);
+            return mk_map_iterator<_Index, false>(std::get<_Index>(maps_).find(_key));
         }
 
-        template<size_t _Index>
-        inline typename mk_map_tuple<_THashMap, _TValue, _Index, _TLayer, _TLayers...>::map_type::const_iterator
+        template <size_t _Index>
+        inline mk_map_iterator<_Index, true>
             find(const typename mk_nth_helper<_Index, _TLayer, _TLayers...>::type::key_type& _key) const
         {
-            return std::get<_Index>(maps_).find(_key);
+            return mk_map_iterator<_Index, true>(std::get<_Index>(maps_).find(_key));
         }
-        
-        inline typename mk_map_tuple<_THashMap, _TValue, 0, _TLayer, _TLayers...>::map_type::iterator
+
+        inline iterator
             find(const typename mk_nth_helper<0, _TLayer, _TLayers...>::type::key_type& _key)
         {
-            return std::get<0>(maps_).find(_key);
+            return find<0>(_key);
         }
-        
-        inline typename mk_map_tuple<_THashMap, _TValue, 0, _TLayer, _TLayers...>::map_type::const_iterator
+
+        inline const_iterator
             find(const typename mk_nth_helper<0, _TLayer, _TLayers...>::type::key_type& _key) const
         {
-            return std::get<0>(maps_).find(_key);
+            return find<0>(_key);
         }
 
-        template<size_t _Index>
-        inline typename mk_map_tuple<_THashMap, _TValue, _Index, _TLayer, _TLayers...>::map_type::iterator
+        template <size_t _Index>
+        inline mk_map_iterator<_Index, false>
             end()
         {
-            return std::get<_Index>(maps_).end();
+            return mk_map_iterator<_Index, false>(std::get<_Index>(maps_).end());
         }
 
-        template<size_t _Index>
-        inline typename mk_map_tuple<_THashMap, _TValue, _Index, _TLayer, _TLayers...>::map_type::const_iterator
+        template <size_t _Index>
+        inline mk_map_iterator<_Index, true>
             end() const
         {
-            return std::get<_Index>(maps_).end();
+            return mk_map_iterator<_Index, true>(std::get<_Index>(maps_).end());
         }
 
-        inline typename mk_map_tuple<_THashMap, _TValue, 0, _TLayer, _TLayers...>::map_type::iterator
+        inline iterator
             end()
         {
-            return std::get<0>(maps_).end();
+            return end<0>();
         }
 
-        inline typename mk_map_tuple<_THashMap, _TValue, 0, _TLayer, _TLayers...>::map_type::const_iterator
+        inline const_iterator
             end() const
         {
-            return std::get<0>(maps_).end();
+            return end<0>();
         }
-        
-        template<size_t _Index>
-        inline typename mk_map_tuple<_THashMap, _TValue, _Index, _TLayer, _TLayers...>::map_type::iterator
+
+        template <size_t _Index>
+        inline mk_map_iterator<_Index, false>
             begin()
         {
-            return std::get<_Index>(maps_).begin();
+            return mk_map_iterator<_Index, false>(std::get<_Index>(maps_).begin());
         }
 
-        template<size_t _Index>
-        inline typename mk_map_tuple<_THashMap, _TValue, _Index, _TLayer, _TLayers...>::map_type::const_iterator
+        template <size_t _Index>
+        inline mk_map_iterator<_Index, true>
             begin() const
         {
-            return std::get<_Index>(maps_).begin();
+            return mk_map_iterator<_Index, true>(std::get<_Index>(maps_).begin());
         }
-        
-        inline typename mk_map_tuple<_THashMap, _TValue, 0, _TLayer, _TLayers...>::map_type::iterator
+
+        inline iterator
             begin()
         {
-            return std::get<0>(maps_).begin();
+            return begin<0>();
         }
-        
-        inline typename mk_map_tuple<_THashMap, _TValue, 0, _TLayer, _TLayers...>::map_type::const_iterator
+
+        inline const_iterator
             begin() const
         {
-            return std::get<0>(maps_).begin();
+            return begin<0>();
         }
-        
-        template<size_t _Index>
-        inline typename mk_map_tuple<_THashMap, _TValue, _Index, _TLayer, _TLayers...>::map_type::iterator
-            erase(typename mk_map_tuple<_THashMap, _TValue, _Index, _TLayer, _TLayers...>::map_type::iterator _it)
+
+        template <size_t _Index, bool _IsConst>
+        inline mk_map_iterator<_Index, false>
+            erase(mk_map_iterator<_Index, _IsConst> _it)
         {
-            if (_it == std::get<_Index>(maps_).end())
-                return _it;
+            auto& map = std::get<_Index>(maps_);
+            if (_it.base() == map.end())
+                return mk_map_iterator<_Index, false>(map.end());
             erase_impl<_Index, sizeof...(_TLayers)>(_it->first.tuple());
-            return std::get<_Index>(maps_).erase(_it);
+            return mk_map_iterator<_Index, false>(map.erase(_it.base()));
         }
 
-        template<size_t _Index>
-        inline typename mk_map_tuple<_THashMap, _TValue, _Index, _TLayer, _TLayers...>::map_type::iterator
-            erase(typename mk_map_tuple<_THashMap, _TValue, _Index, _TLayer, _TLayers...>::map_type::const_iterator _it)
+        inline iterator erase(iterator _it)
         {
-            if (_it == std::get<_Index>(maps_).end())
-                return _it;
-            erase_impl<_Index, sizeof...(_TLayers)>(_it->first.tuple());
-            return std::get<_Index>(maps_).erase(_it);
+            return erase<0, false>(_it);
         }
 
-        inline typename mk_map_tuple<_THashMap, _TValue, 0, _TLayer, _TLayers...>::map_type::iterator
-            erase(typename mk_map_tuple<_THashMap, _TValue, 0, _TLayer, _TLayers...>::map_type::iterator _it)
+        inline iterator erase(const_iterator _it)
         {
-            if (_it == std::get<0>(maps_).end())
-                return _it;
-            erase_impl<0, sizeof...(_TLayers)>(_it->first.tuple());
-            return std::get<0>(maps_).erase(_it);
-        }
-
-        inline typename mk_map_tuple<_THashMap, _TValue, 0, _TLayer, _TLayers...>::map_type::iterator
-            erase(typename mk_map_tuple<_THashMap, _TValue, 0, _TLayer, _TLayers...>::map_type::const_iterator _it)
-        {
-            if (_it == std::get<0>(maps_).end())
-                return _it;
-            erase_impl<0, sizeof...(_TLayers)>(_it->first.tuple());
-            return std::get<0>(maps_).erase(_it);
+            return erase<0, true>(_it);
         }
 
         template<size_t _Index>
@@ -377,13 +455,13 @@ namespace container {
         {
             if (exist_each_impl<sizeof...(_TLayers)>(_key))
                 return false;
-            return  insert_impl<sizeof...(_TLayers)>(_key, _value);
+            return  insert_impl<sizeof...(_TLayers)>(_key, std::make_shared<_TValue>(_value));
         }
         
     protected:
 
         template<size_t _Index>
-        inline bool insert_impl(const mk_tuple<_TLayer, _TLayers...>& _key, const _TValue& _value)
+        inline bool insert_impl(const mk_tuple<_TLayer, _TLayers...>& _key, const value_ptr_t& _value)
         {
             return mk_details::inserter<_Index>::insert(maps_, _key, _value);
         }
