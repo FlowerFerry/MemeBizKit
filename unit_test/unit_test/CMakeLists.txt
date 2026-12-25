@@ -415,6 +415,9 @@ target_link_libraries(test_lmdb_id_mapper_read_lifetime PRIVATE
     sqlite3_amalg
     lmdb_amalg
 )
+if(ANDROID)
+    target_link_libraries(test_lmdb_id_mapper_read_lifetime PRIVATE log)
+endif()
 set_target_properties(test_lmdb_id_mapper_read_lifetime PROPERTIES
     BUILD_WITH_INSTALL_RPATH TRUE
     INSTALL_RPATH "$ORIGIN"
@@ -463,6 +466,9 @@ target_link_libraries(test_sqlite3_sequence_lifecycle PRIVATE
     sqlite3_amalg
     lmdb_amalg
 )
+if(ANDROID)
+    target_link_libraries(test_sqlite3_sequence_lifecycle PRIVATE log)
+endif()
 set_target_properties(test_sqlite3_sequence_lifecycle PROPERTIES
     BUILD_WITH_INSTALL_RPATH TRUE
     INSTALL_RPATH "$ORIGIN"
