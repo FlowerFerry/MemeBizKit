@@ -56,7 +56,11 @@ TEST_CASE("dkhmap - erase single", "[dkhmap]")
     map.insert("key1", "sub2", 200);
     
     auto it = map.erase({"key1", "sub1"});
-    REQUIRE(it != map.end());
+    // erase() returns the iterator following the erased element. When the
+    // erased element happens to be last in iteration order that iterator is
+    // end(): MSVC and libstdc++ order the nodes differently, so both results
+    // are valid.
+    REQUIRE((it == map.end() || it->first == dkhmap::key_type{ "key1", "sub2" }));
     REQUIRE(map.size() == 1);
     REQUIRE(!map.contains("key1", "sub1"));
     REQUIRE(map.contains("key1", "sub2"));
