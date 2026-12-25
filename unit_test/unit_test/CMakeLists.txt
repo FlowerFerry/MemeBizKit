@@ -310,6 +310,7 @@ set(SRC_FILES
     test_lmdb_group_linkage.cpp
     test_mkhmap.cpp
     test_dkhmap.cpp
+    test_paho_async_client.cpp
 )
 
 add_executable(${PROJECT_NAME} ${SRC_FILES})
@@ -336,6 +337,7 @@ target_include_directories(${PROJECT_NAME} PRIVATE
     ${libuv_SOURCE_DIR}/include
     ${uvw_SOURCE_DIR}/src
     ${CMAKE_CURRENT_SOURCE_DIR}/../../include
+    ${CMAKE_CURRENT_SOURCE_DIR}/mock_paho
 )
 
 target_link_libraries(${PROJECT_NAME} PRIVATE

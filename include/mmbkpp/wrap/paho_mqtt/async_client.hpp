@@ -222,9 +222,10 @@ public:
 /**
  * @brief Returns a const reference to the native connect options.
  *
- * @warning The raw Paho struct (conn_opts_.raw()) is accessed without mtx_.
- *          This is safe only as long as set_conn_opts() guards against
- *          modification while connected or while auto-reconnect is running.
+ * @warning The returned reference aliases conn_opts_, which set_conn_opts()
+ *          rewrites in place under mtx_.  Paho itself never sees this struct
+ *          (__connect_mt() hands it an immutable snapshot), but reading this
+ *          reference without mtx_ still races with set_conn_opts().
  * @return const connect_native_options&
  */
     inline constexpr const connect_native_options& connect_opts() const noexcept { return conn_opts_; }
@@ -365,7 +366,12 @@ protected:
     mgpp::err __disconnect_mt();
     
     //mgpp::err __set_auto_reconnect(bool _b);
-    inline constexpr bool __auto_reconnect_enable() const noexcept { return conn_opts_.raw().automaticReconnect != 0; }
+    // R25 fix: read conn_opts_ under mtx_ (set_conn_opts() mutates it there).
+    inline bool __auto_reconnect_enable() const noexcept
+    {
+        std::lock_guard<std::mutex> locker(mtx_);
+        return conn_opts_.raw().automaticReconnect != 0;
+    }
 
     inline bool __auto_reconn_hdl_running_mt() const noexcept
     {
@@ -469,6 +475,14 @@ protected:
     MQTTAsync native_cli_;
     create_native_options create_opts_;
     connect_native_options conn_opts_;
+    // R25 fix: immutable snapshot of conn_opts_ taken under mtx_ by
+    // __connect_mt() at the disconnected -> connecting transition.  Paho
+    // keeps pointers into the options struct it receives (m->connect.ssl
+    // and friends) for the lifetime of the attempt, so MQTTAsync_connect()
+    // is always handed this snapshot -- never conn_opts_ itself.  The
+    // snapshot stays alive until the next transition replaces it or the
+    // client is destroyed.
+    std::shared_ptr<const connect_native_options> conn_snapshot_;
     disconnect_native_options disconn_opts_;
 
     log_level log_lvl_ = log_level::warn;
@@ -612,39 +626,28 @@ inline mgpp::err uvbasic_client::set_conn_opts(const connect_options& _opts)
     // is never contended with our mtx_ in opposite order.
     if (__is_connected_safe())
         return mgpp::err{ MGEC__PERM, "already connected" };
-    
+
+    // R25 fix: the state checks and conn_opts_.assign() now live in the SAME
+    // critical section.  __connect_mt() flips disconnected -> connecting and
+    // snapshots conn_opts_ under this same mutex, so there is no window where
+    // this call validates "not connected" and then rewrites conn_opts_ while
+    // a connect attempt is in flight.
+    //
+    // HI-1 fix (preserved): Paho is never handed &conn_opts_.raw() directly.
+    // __connect_mt() passes it an immutable snapshot (conn_snapshot_) that
+    // stays alive for the whole attempt (including Paho's internal
+    // automaticReconnect retries, which dereference m->connect.ssl), so the
+    // assign() below can no longer free ssl options Paho still points to.
+    std::unique_lock<std::mutex> locker(mtx_);
+
     if (__auto_reconn_hdl_running_mt())
         return mgpp::err{ MGEC__PERM, "auto reconnect is running" };
 
-    // HI-1 fix: refuse modification while a connection attempt (including
-    // Paho's internal automaticReconnect) is in flight.  When Paho calls
-    // MQTTAsync_connect(), it stores our conn_opts_ raw pointer in its
-    // internal m->connect struct (shallow copy).  The ssl field in that
-    // struct points directly to ssl_opt_ inside conn_opts_.  On every
-    // auto-reconnect retry, Paho dereferences m->connect.ssl to deep-copy
-    // the SSL strings via MQTTStrdup() (MQTTAsync.c line ~800).
-    //
-    // If we call conn_opts_.assign() here — which may destroy the old
-    // ssl_opt_ unique_ptr — Paho's next retry reads freed memory:
-    //
-    //   m->connect.ssl  →  ssl_opt_.get()  →  [freed]  ← UAF crash
-    //
-    // Timeline:
-    //   T1  connect(SSL_A)               → Paho saves m->connect.ssl → &SSL_A
-    //   T2  network drops               → Paho starts auto-reconnect
-    //   T3  set_conn_opts(SSL_B)         → conn_opts_.assign() frees SSL_A
-    //   T4  Paho retries                 → reads m->connect.ssl → UAF
-    //
-    // connect_status_ transitions to connecting inside on_connect_lost
-    // (line ~1769) when automaticReconnect is nonzero, which covers both
-    // Paho internal and wrapper-driven reconnect.  Reading it without mtx_
-    // is safe because connect_status_.value is std::atomic.
     if (connect_status_.value.load(std::memory_order_acquire) != connect_status::disconnected)
         return mgpp::err{ MGEC__PERM,
             "connect options cannot be modified while connecting; "
             "disconnect and wait for the callback before changing options" };
 
-    std::unique_lock<std::mutex> locker(mtx_);
     conn_opts_.assign(_opts);
     
     // F-N2 fix: Re-inject SSL error/PSK callbacks that may have been
@@ -687,10 +690,20 @@ inline mgpp::err uvbasic_client::set_disconn_opts(const disconnect_options& _opt
     if (__is_connected_safe())
         return mgpp::err{ MGEC__PERM, "already connected" };
 
+    // R25 fix: same critical-section rule as set_conn_opts().
+    // __disconnect_mt() checks the state, flips it to disconnecting and
+    // snapshots disconn_opts_ under this same mutex; MQTTAsync_disconnect()
+    // then receives that stack copy, so this assign() can never rewrite
+    // options Paho is reading.
+    std::unique_lock<std::mutex> locker(mtx_);
+
     if (__auto_reconn_hdl_running_mt())
         return mgpp::err{ MGEC__PERM, "auto reconnect is running" };
 
-    std::unique_lock<std::mutex> locker(mtx_);
+    if (connect_status_.value.load(std::memory_order_acquire) != connect_status::disconnected)
+        return mgpp::err{ MGEC__PERM,
+            "disconnect options cannot be modified while a connection is in progress" };
+
     disconn_opts_.assign(_opts);
     return {};
 }
@@ -951,18 +964,6 @@ inline mgpp::err uvbasic_client::send_message(const memepp::string& _destination
         _log(log_level::trace, "uvbasic_client({})::send_message | topic={}",
             create_opts_.client_id(), _destination_name.data());
     _opts.context = this;
-    // CR-2 fix: use conn_opts_ (actual connection version) instead of
-    // create_opts_ (always MQTTVERSION_DEFAULT).  The MQTT protocol version
-    // is determined by the connect() call, not by create options.
-    if (conn_opts_.raw().MQTTVersion < MQTTVERSION_5)
-    {
-        _opts.onSuccess = __on_publish_success;
-        _opts.onFailure = __on_publish_failure;
-    }
-    else {
-        _opts.onSuccess5 = __on_publish_success5;
-        _opts.onFailure5 = __on_publish_failure5;
-    }
 
     std::unique_lock<std::mutex> locker(mtx_);
     auto hdl = native_cli_;
@@ -970,9 +971,28 @@ inline mgpp::err uvbasic_client::send_message(const memepp::string& _destination
     // on_destroy()'s concurrent self_.reset() on the event-loop thread.
     // std::shared_ptr copy is NOT thread-safe when concurrent with write.
     auto self = self_;
+    // R25 fix: read the MQTT version in the SAME critical section that
+    // captures the handle; set_conn_opts() rewrites conn_opts_ under mtx_.
+    // Reading it before taking the lock raced with that rewrite and could
+    // wire the callbacks for the wrong protocol version.
+    // CR-2 fix: use conn_opts_ (actual connection version) instead of
+    // create_opts_ (always MQTTVERSION_DEFAULT).  The MQTT protocol version
+    // is determined by the connect() call, not by create options.
+    const bool is_v5 = conn_opts_.raw().MQTTVersion >= MQTTVERSION_5;
     if (!hdl)
         return mgpp::err{ MGEC__PERM, "client not created" };
     locker.unlock();
+
+    if (is_v5)
+    {
+        _opts.onSuccess5 = __on_publish_success5;
+        _opts.onFailure5 = __on_publish_failure5;
+    }
+    else
+    {
+        _opts.onSuccess = __on_publish_success;
+        _opts.onFailure = __on_publish_failure;
+    }
 
     int rc = 0;
     if ((rc = MQTTAsync_sendMessage(hdl, _destination_name.data(), &_msg, &_opts)) != MQTTASYNC_SUCCESS)
@@ -1004,27 +1024,32 @@ inline mgpp::err uvbasic_client::subscribe(const memepp::string& _topic, int _qo
         _log(log_level::trace, "uvbasic_client({})::subscribe | topic={} qos={}",
             create_opts_.client_id(), _topic.data(), _qos);
     _opts.context = this;
-    // CR-2 fix: use conn_opts_ (actual connection version) instead of
-    // create_opts_ (always MQTTVERSION_DEFAULT).  The MQTT protocol version
-    // is determined by the connect() call, not by create options.
-    if (conn_opts_.raw().MQTTVersion < MQTTVERSION_5)
-    {
-        _opts.onSuccess = __on_subscribe_success;
-        _opts.onFailure = __on_subscribe_failure;
-    }
-    else {
-        _opts.onSuccess5 = __on_subscribe_success5;
-        _opts.onFailure5 = __on_subscribe_failure5;
-    }
 
     std::unique_lock locker(mtx_);
     auto hdl = native_cli_;
     // C4 fix: capture self_ under mtx_ to prevent data race with
     // on_destroy()'s concurrent self_.reset() on the event-loop thread.
     auto self = self_;
+    // R25 fix: read the MQTT version under mtx_ (same critical section as
+    // the handle capture); set_conn_opts() rewrites conn_opts_ there.
+    // CR-2 fix: use conn_opts_ (actual connection version) instead of
+    // create_opts_ (always MQTTVERSION_DEFAULT).  The MQTT protocol version
+    // is determined by the connect() call, not by create options.
+    const bool is_v5 = conn_opts_.raw().MQTTVersion >= MQTTVERSION_5;
     if (!hdl)
         return mgpp::err{ MGEC__PERM, "client not created" };
     locker.unlock();
+
+    if (is_v5)
+    {
+        _opts.onSuccess5 = __on_subscribe_success5;
+        _opts.onFailure5 = __on_subscribe_failure5;
+    }
+    else
+    {
+        _opts.onSuccess = __on_subscribe_success;
+        _opts.onFailure = __on_subscribe_failure;
+    }
 
     int rc = 0;
     if ((rc = MQTTAsync_subscribe(hdl, _topic.data(), _qos, &_opts)) != MQTTASYNC_SUCCESS)
@@ -1055,27 +1080,32 @@ inline mgpp::err uvbasic_client::unsubscribe(const memepp::string& _topic, MQTTA
         _log(log_level::trace, "uvbasic_client({})::unsubscribe | topic={}",
             create_opts_.client_id(), _topic.data());
     _opts.context = this;
-    // CR-2 fix: use conn_opts_ (actual connection version) instead of
-    // create_opts_ (always MQTTVERSION_DEFAULT).  The MQTT protocol version
-    // is determined by the connect() call, not by create options.
-    if (conn_opts_.raw().MQTTVersion < MQTTVERSION_5)
-    {
-        _opts.onSuccess = __on_unsubscribe_success;
-        _opts.onFailure = __on_unsubscribe_failure;
-    }
-    else {
-        _opts.onSuccess5 = __on_unsubscribe_success5;
-        _opts.onFailure5 = __on_unsubscribe_failure5;
-    }
-        
+
     std::unique_lock locker(mtx_);
     auto hdl = native_cli_;
     // C4 fix: capture self_ under mtx_ to prevent data race with
     // on_destroy()'s concurrent self_.reset() on the event-loop thread.
     auto self = self_;
+    // R25 fix: read the MQTT version under mtx_ (same critical section as
+    // the handle capture); set_conn_opts() rewrites conn_opts_ there.
+    // CR-2 fix: use conn_opts_ (actual connection version) instead of
+    // create_opts_ (always MQTTVERSION_DEFAULT).  The MQTT protocol version
+    // is determined by the connect() call, not by create options.
+    const bool is_v5 = conn_opts_.raw().MQTTVersion >= MQTTVERSION_5;
     if (!hdl)
         return mgpp::err{ MGEC__PERM, "client not created" };
     locker.unlock();
+
+    if (is_v5)
+    {
+        _opts.onSuccess5 = __on_unsubscribe_success5;
+        _opts.onFailure5 = __on_unsubscribe_failure5;
+    }
+    else
+    {
+        _opts.onSuccess = __on_unsubscribe_success;
+        _opts.onFailure = __on_unsubscribe_failure;
+    }
 
     int rc = 0;
     if ((rc = MQTTAsync_unsubscribe(hdl, _topic.data(), &_opts)) != MQTTASYNC_SUCCESS)
@@ -1810,7 +1840,13 @@ inline void uvbasic_client::on_connect_lost(char* _cause)
         return;
     }
 
-    if (conn_opts_.raw().automaticReconnect != 0)
+    bool auto_reconn = false;
+    {
+        // R25 fix: conn_opts_ is rewritten under mtx_ by set_conn_opts().
+        std::lock_guard<std::mutex> locker(mtx_);
+        auto_reconn = conn_opts_.raw().automaticReconnect != 0;
+    }
+    if (auto_reconn)
     {
         // If connect_status_ is already connecting, user called connect()
         // concurrently and a fresh connect is in flight.  Only set up
@@ -2196,7 +2232,13 @@ inline void uvbasic_client::on_connect_failure(MQTTAsync_failureData* _response)
         return;
     }
 
-    if (conn_opts_.raw().automaticReconnect != 0)
+    bool auto_reconn = false;
+    {
+        // R25 fix: conn_opts_ is rewritten under mtx_ by set_conn_opts().
+        std::lock_guard<std::mutex> locker(mtx_);
+        auto_reconn = conn_opts_.raw().automaticReconnect != 0;
+    }
+    if (auto_reconn)
     {
         // C2 fix: always set wait_conn_restored_ when Paho automaticReconnect
         // is enabled.  Previously the if-guard below skipped this when
@@ -2316,7 +2358,13 @@ inline void uvbasic_client::on_connect_failure5(MQTTAsync_failureData5* _respons
         return;
     }
 
-    if (conn_opts_.raw().automaticReconnect != 0)
+    bool auto_reconn = false;
+    {
+        // R25 fix: conn_opts_ is rewritten under mtx_ by set_conn_opts().
+        std::lock_guard<std::mutex> locker(mtx_);
+        auto_reconn = conn_opts_.raw().automaticReconnect != 0;
+    }
+    if (auto_reconn)
     {
         // C2 fix: always set wait_conn_restored_ when Paho automaticReconnect
         // is enabled.  Previously the if-guard below skipped this when
@@ -3149,14 +3197,19 @@ inline void uvbasic_client::on_destroy()
 /**
  * @brief Internal: performs the actual MQTTAsync_connect() call.
  *
- * ## Pre-condition checks:
- *   1. native_cli_ is non-null (under mtx_).
+ * ## Pre-condition checks (all under mtx_):
+ *   1. native_cli_ is non-null.
  *   2. disconnect_requested_ is false (acquire).
  *   3. connect_status_ == disconnected (acquire).
  *
  * ## Execution:
- *   1. Sets connect_status_ = connecting (release).
- *   2. Calls MQTTAsync_connect(hdl, &conn_opts_.raw()).
+ *   1. In the SAME critical section: sets connect_status_ = connecting
+ *      (release) and takes an immutable snapshot of conn_opts_
+ *      (conn_snapshot_, a shared_ptr<const connect_native_options>).
+ *   2. Calls MQTTAsync_connect(hdl, &snapshot->raw()) outside mtx_.  It
+ *      never passes &conn_opts_.raw(): set_conn_opts() rewrites conn_opts_
+ *      under mtx_ and Paho keeps pointers into the options struct (see the
+ *      R25 fix note in set_conn_opts()).
  *   3. On synchronous failure: rolls back to disconnected and, if
  *      disconnect_requested_ is now true (disconnect() called concurrently),
  *      clears the flag to prevent permanent deadlock.
@@ -3167,29 +3220,46 @@ inline void uvbasic_client::on_destroy()
  * @retval MGEC__ERR       MQTTAsync_connect() returned a synchronous error.
  *
  * @note Thread: caller's thread (connect() or retry timer callback).
- * @note The _mt suffix is historical; no mutex is held during the Paho call.
+ * @note No mutex is held during the Paho call.
  */
 inline mgpp::err uvbasic_client::__connect_mt()
 {
-    std::unique_lock<std::mutex> locker(mtx_);
-    auto hdl = native_cli_;
-    if (!hdl)
-        return mgpp::err{ MGEC__ALREADY, "already disconnected" };
-    locker.unlock();
+    MQTTAsync hdl = nullptr;
+    std::shared_ptr<const connect_native_options> snapshot;
+    {
+        // R25 fix: the state checks, the disconnected -> connecting
+        // transition and the options snapshot all happen in ONE critical
+        // section.  set_conn_opts() validates the state and rewrites
+        // conn_opts_ under this same mutex, so the snapshot taken here is
+        // immutable for the whole attempt (including Paho's internal
+        // automaticReconnect retries, which dereference m->connect.ssl).
+        std::unique_lock<std::mutex> locker(mtx_);
+        hdl = native_cli_;
+        if (!hdl)
+            return mgpp::err{ MGEC__ALREADY, "already disconnected" };
 
-    if (disconnect_requested_.load(std::memory_order_acquire))
-        return mgpp::err{ MGEC__INPROGRESS, "disconnect in progress" };
+        if (disconnect_requested_.load(std::memory_order_acquire))
+            return mgpp::err{ MGEC__INPROGRESS, "disconnect in progress" };
 
-    if (connect_status_.value.load(std::memory_order_acquire) != connect_status::disconnected)
-        return mgpp::err{ MGEC__ALREADY, "already connected or connecting" };
-    connect_status_.value.store(connect_status::connecting, std::memory_order_release);
+        if (connect_status_.value.load(std::memory_order_acquire) != connect_status::disconnected)
+            return mgpp::err{ MGEC__ALREADY, "already connected or connecting" };
+
+        // Immutable snapshot handed to Paho outside the lock.  Paho keeps
+        // pointers into the options struct it receives, so the snapshot is
+        // owned by conn_snapshot_ and stays alive until the next attempt
+        // replaces it (or the client is destroyed).
+        snapshot = std::make_shared<const connect_native_options>(conn_opts_);
+        conn_snapshot_ = snapshot;
+        connect_status_.value.store(connect_status::connecting, std::memory_order_release);
+    }
     if (log_lvl_ <= log_level::trace)
         _log(log_level::trace, "uvbasic_client({}) status ->connecting | caller=__connect_mt",
             create_opts_.client_id());
 
     int rc = 0;
-    if ((rc = MQTTAsync_connect(hdl, &conn_opts_.raw())) != MQTTASYNC_SUCCESS)
+    if ((rc = MQTTAsync_connect(hdl, &snapshot->raw())) != MQTTASYNC_SUCCESS)
     {
+        std::unique_lock<std::mutex> locker(mtx_);
         connect_status_.value.store(connect_status::disconnected, std::memory_order_release);
         // Bug fix: if disconnect() was called while connecting, the flag was set
         // and the caller of disconnect() returned OK expecting a future callback.
@@ -3206,13 +3276,15 @@ inline mgpp::err uvbasic_client::__connect_mt()
 /**
  * @brief Internal: performs the actual MQTTAsync_disconnect() call.
  *
- * ## Pre-condition checks:
- *   1. native_cli_ is non-null (under mtx_).
+ * ## Pre-condition checks (all under mtx_):
+ *   1. native_cli_ is non-null.
  *   2. connect_status_ == connected (acquire).
  *
  * ## Execution:
- *   1. Sets connect_status_ = disconnecting (release).
- *   2. Calls MQTTAsync_disconnect(hdl, &disconn_opts_.raw()).
+ *   1. In the SAME critical section: sets connect_status_ = disconnecting
+ *      (release) and copies disconn_opts_.raw() into a local value snapshot.
+ *   2. Calls MQTTAsync_disconnect(hdl, &snapshot) outside mtx_ (Paho copies
+ *      MQTTAsync_disconnectOptions synchronously, so the stack copy is safe).
  *   3. On synchronous failure (e.g. Paho returns MQTTASYNC_DISCONNECTED
  *      because m->c->connected == 0): rolls back to connected and clears
  *      disconnect_requested_ defensively.
@@ -3227,28 +3299,37 @@ inline mgpp::err uvbasic_client::__connect_mt()
  */
 inline mgpp::err uvbasic_client::__disconnect_mt()
 {
-    std::unique_lock<std::mutex> locker(mtx_);
-    auto hdl = native_cli_;
-    if (hdl == nullptr)
-        return mgpp::err{ MGEC__ALREADY, "already disconnected" };
-    locker.unlock();
-
-    if (connect_status_.value.load(std::memory_order_acquire) != connect_status::connected)
+    MQTTAsync hdl = nullptr;
+    MQTTAsync_disconnectOptions disconn_snapshot;
     {
-        // Bug fix: disconnect() set disconnect_requested_ = true before calling
-        // __disconnect_mt().  If connect_status_ changed between the two checks
-        // (TOCTOU), clear the flag so connect() is not permanently blocked.
-        disconnect_requested_.store(false, std::memory_order_release);
-        return mgpp::err{ MGEC__ALREADY, "already disconnected" };
+        // R25 fix: state check, connected -> disconnecting transition and the
+        // disconnect-options snapshot all happen in ONE critical section --
+        // the same one set_disconn_opts() uses to rewrite disconn_opts_.
+        std::unique_lock<std::mutex> locker(mtx_);
+        hdl = native_cli_;
+        if (hdl == nullptr)
+            return mgpp::err{ MGEC__ALREADY, "already disconnected" };
+
+        if (connect_status_.value.load(std::memory_order_acquire) != connect_status::connected)
+        {
+            // Bug fix: disconnect() set disconnect_requested_ = true before calling
+            // __disconnect_mt().  If connect_status_ changed between the two checks
+            // (TOCTOU), clear the flag so connect() is not permanently blocked.
+            disconnect_requested_.store(false, std::memory_order_release);
+            return mgpp::err{ MGEC__ALREADY, "already disconnected" };
+        }
+        connect_status_.value.store(connect_status::disconnecting, std::memory_order_release);
+        disconn_snapshot = disconn_opts_.raw();
     }
-    connect_status_.value.store(connect_status::disconnecting, std::memory_order_release);
+
     if (log_lvl_ <= log_level::trace)
         _log(log_level::trace, "uvbasic_client({}) status ->disconnecting | caller=__disconnect_mt",
             create_opts_.client_id());
 
     int rc = 0;
-    if ((rc = MQTTAsync_disconnect(hdl, &disconn_opts_.raw())) != MQTTASYNC_SUCCESS)
+    if ((rc = MQTTAsync_disconnect(hdl, &disconn_snapshot)) != MQTTASYNC_SUCCESS)
     {
+        std::unique_lock<std::mutex> locker(mtx_);
         connect_status_.value.store(connect_status::connected, std::memory_order_release);
         // Bug fix: if MQTTAsync_disconnect fails synchronously (e.g. Paho reports
         // MQTTASYNC_DISCONNECTED because m->c->connected==0), clear the flag so
