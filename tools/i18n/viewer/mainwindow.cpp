@@ -3,6 +3,7 @@
 
 #include <QAction>
 #include <QCheckBox>
+#include <QCloseEvent>
 #include <QComboBox>
 #include <QFileDialog>
 #include <QFileInfo>
@@ -221,6 +222,12 @@ void MainWindow::onDeleteLanguage()
     if (lang.isEmpty())
         return;
 
+    // R30: deleting a language reloads every row, which would silently drop
+    // unsaved edits belonging to other languages too.  Confirm (Save /
+    // Discard / Cancel) before asking about -- or performing -- the deletion.
+    if (!confirmDiscardChanges())
+        return;
+
     const auto reply = QMessageBox::warning(
         this, tr("Delete language"),
         tr("Delete every translation of language '%1' from the database?\n"
@@ -360,9 +367,31 @@ bool MainWindow::confirmDiscardChanges()
 
     const auto reply = QMessageBox::question(
         this, tr("Unsaved changes"),
-        tr("There are %1 unsaved change(s). Discard them?")
+        tr("There are %1 unsaved change(s). Save them before continuing?")
             .arg(m_model->dirtyCount()),
-        QMessageBox::Discard | QMessageBox::Cancel, QMessageBox::Cancel);
+        QMessageBox::Save | QMessageBox::Discard | QMessageBox::Cancel,
+        QMessageBox::Cancel);
+
+    if (reply == QMessageBox::Save) {
+        QString error;
+        if (!m_model->submitChanges(&error)) {
+            QMessageBox::critical(this, tr("Save failed"), error);
+            return false;
+        }
+        updateStatusBar();
+        statusBar()->showMessage(tr("Changes saved"), 3000);
+        return true;
+    }
 
     return reply == QMessageBox::Discard;
+}
+
+void MainWindow::closeEvent(QCloseEvent *event)
+{
+    // R30: closing the window must not silently drop unsaved edits either.
+    if (!confirmDiscardChanges()) {
+        event->ignore();
+        return;
+    }
+    QMainWindow::closeEvent(event);
 }

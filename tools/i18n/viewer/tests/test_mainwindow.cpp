@@ -1,0 +1,427 @@
+#include <QAbstractButton>
+#include <QAction>
+#include <QApplication>
+#include <QComboBox>
+#include <QMainWindow>
+#include <QMessageBox>
+#include <QMetaObject>
+#include <QModelIndex>
+#include <QSqlDatabase>
+#include <QSqlError>
+#include <QSqlQuery>
+#include <QString>
+#include <QStringList>
+#include <QTemporaryDir>
+#include <QTest>
+#include <QTimer>
+#include <QUuid>
+#include <QVariant>
+#include <QWidget>
+
+#include "mainwindow.h"
+#include "translationmodel.h"
+
+namespace {
+
+QString uniqueConnectionName(const char *prefix)
+{
+    return QString::fromLatin1(prefix) + QLatin1Char('_') +
+           QUuid::createUuid().toString(QUuid::WithoutBraces);
+}
+
+bool createDatabase(const QString &path, QString *error)
+{
+    const QString connection = uniqueConnectionName("setup");
+    bool ok = false;
+    {
+        QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"),
+                                                     connection);
+        db.setDatabaseName(path);
+        if (!db.open()) {
+            if (error)
+                *error = db.lastError().text();
+        } else {
+            const QStringList statements = {
+                QStringLiteral(
+                    "CREATE TABLE i18n_language ("
+                    "lang TEXT PRIMARY KEY, "
+                    "plural_rule TEXT NOT NULL DEFAULT '') WITHOUT ROWID"),
+                QStringLiteral(
+                    "CREATE TABLE i18n_message ("
+                    "lang TEXT NOT NULL, "
+                    "ctx TEXT NOT NULL DEFAULT '', "
+                    "msgid TEXT NOT NULL, "
+                    "form INTEGER NOT NULL DEFAULT 0, "
+                    "msgstr TEXT NOT NULL, "
+                    "PRIMARY KEY (lang, ctx, msgid, form)) WITHOUT ROWID"),
+                QStringLiteral(
+                    "INSERT INTO i18n_language(lang, plural_rule) VALUES "
+                    "('en', 'nplurals=2; plural=n != 1;')"),
+                QStringLiteral(
+                    "INSERT INTO i18n_language(lang, plural_rule) VALUES "
+                    "('zh-CN', 'nplurals=1; plural=0;')"),
+                QStringLiteral(
+                    "INSERT INTO i18n_message(lang, ctx, msgid, form, msgstr) "
+                    "VALUES ('en', '', 'File', 0, 'en-File')"),
+                QStringLiteral(
+                    "INSERT INTO i18n_message(lang, ctx, msgid, form, msgstr) "
+                    "VALUES ('en', '', 'Open', 0, 'en-Open')"),
+                QStringLiteral(
+                    "INSERT INTO i18n_message(lang, ctx, msgid, form, msgstr) "
+                    "VALUES ('zh-CN', '', 'File', 0, 'zh-File')"),
+            };
+
+            ok = true;
+            QSqlQuery query(db);
+            for (const QString &sql : statements) {
+                if (!query.exec(sql)) {
+                    ok = false;
+                    if (error)
+                        *error = query.lastError().text();
+                    break;
+                }
+            }
+            db.close();
+        }
+    }
+    QSqlDatabase::removeDatabase(connection);
+    return ok;
+}
+
+QString queryValue(const QString &path, const QString &sql)
+{
+    const QString connection = uniqueConnectionName("query");
+    QString value;
+    {
+        QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"),
+                                                     connection);
+        db.setDatabaseName(path);
+        if (!db.open()) {
+            value = QStringLiteral("OPEN ERROR: ") + db.lastError().text();
+        } else {
+            QSqlQuery query(db);
+            if (!query.exec(sql)) {
+                value = QStringLiteral("QUERY ERROR: ") + query.lastError().text();
+            } else if (query.next()) {
+                value = query.value(0).toString();
+            }
+            db.close();
+        }
+    }
+    QSqlDatabase::removeDatabase(connection);
+    return value;
+}
+
+int findRow(TranslationModel *model, const QString &lang, const QString &msgid)
+{
+    for (int row = 0; row < model->rowCount(); ++row) {
+        const TranslationRow *r = model->rowAt(row);
+        if (r && r->lang == lang && r->msgid == msgid)
+            return row;
+    }
+    return -1;
+}
+
+QString visibleMsgstr(TranslationModel *model, const QString &lang,
+                      const QString &msgid)
+{
+    const int row = findRow(model, lang, msgid);
+    if (row < 0)
+        return QStringLiteral("<missing row>");
+    const TranslationRow *r = model->rowAt(row);
+    return r ? r->msgstr : QStringLiteral("<null row>");
+}
+
+} // namespace
+
+class DialogResponder
+{
+public:
+    enum Choice {
+        Cancel,
+        Discard
+    };
+
+    explicit DialogResponder(Choice choice)
+        : m_choice(choice)
+        , m_timer(new QTimer)
+    {
+        QObject::connect(m_timer, &QTimer::timeout, [this]() { handle(); });
+        m_timer->start(10);
+    }
+
+    ~DialogResponder()
+    {
+        m_timer->stop();
+        delete m_timer;
+    }
+
+    int unsavedPrompts() const { return m_unsaved; }
+    int deletePrompts() const { return m_delete; }
+
+private:
+    void handle()
+    {
+        QMessageBox *box = qobject_cast<QMessageBox *>(
+            QApplication::activeModalWidget());
+        if (!box) {
+            const QWidgetList widgets = QApplication::topLevelWidgets();
+            for (QWidget *widget : widgets) {
+                QMessageBox *candidate = qobject_cast<QMessageBox *>(widget);
+                if (candidate && candidate->isVisible()) {
+                    box = candidate;
+                    break;
+                }
+            }
+        }
+        if (!box || !box->isVisible())
+            return;
+
+        const QString text = box->text();
+        if (text.contains(QStringLiteral("unsaved"), Qt::CaseInsensitive) ||
+            text.contains(QStringLiteral("discard"), Qt::CaseInsensitive)) {
+            ++m_unsaved;
+            QAbstractButton *button = box->button(
+                m_choice == Cancel ? QMessageBox::Cancel : QMessageBox::Discard);
+            if (button)
+                button->click();
+            else
+                box->reject();
+            return;
+        }
+
+        if (text.contains(QStringLiteral("Delete every"), Qt::CaseInsensitive) ||
+            text.contains(QStringLiteral("cannot be undone"), Qt::CaseInsensitive)) {
+            ++m_delete;
+            QAbstractButton *button = box->button(QMessageBox::Yes);
+            if (button)
+                button->click();
+            else
+                box->accept();
+            return;
+        }
+
+        // Unknown dialog: reject so a regression cannot hang the test run.
+        box->reject();
+    }
+
+    Choice m_choice;
+    QTimer *m_timer = nullptr;
+    int m_unsaved = 0;
+    int m_delete = 0;
+};
+
+class ViewerUnsavedChangesTests : public QObject
+{
+    Q_OBJECT
+
+private:
+    bool prepareWindowWithEditedChinese(MainWindow &window,
+                                        TranslationModel **modelOut,
+                                        QComboBox **comboOut,
+                                        const QString &dbPath, QString *error)
+    {
+        TranslationModel *model = window.findChild<TranslationModel *>();
+        QComboBox *combo = window.findChild<QComboBox *>();
+        if (!model || !combo) {
+            if (error)
+                *error = QStringLiteral("model or language combo child not found");
+            return false;
+        }
+        if (modelOut)
+            *modelOut = model;
+        if (comboOut)
+            *comboOut = combo;
+
+        window.show();
+        if (!model->openDatabase(dbPath, error))
+            return false;
+
+        combo->blockSignals(true);
+        combo->clear();
+        combo->addItem(QStringLiteral("(all languages)"), QString());
+        for (const QString &lang : model->languages())
+            combo->addItem(lang, lang);
+        combo->setCurrentIndex(0);
+        combo->blockSignals(false);
+        model->setLanguageFilter(QString());
+
+        const int row = findRow(model, QStringLiteral("zh-CN"),
+                                QStringLiteral("File"));
+        if (row < 0) {
+            if (error)
+                *error = QStringLiteral("zh-CN File row not found");
+            return false;
+        }
+        const QModelIndex index = model->index(
+            row, TranslationModel::ColMsgstr);
+        if (!model->setData(index, QStringLiteral("edited-zh"),
+                            Qt::EditRole)) {
+            if (error)
+                *error = QStringLiteral("setData failed");
+            return false;
+        }
+        if (model->dirtyCount() != 1) {
+            if (error)
+                *error = QStringLiteral("expected exactly one dirty row");
+            return false;
+        }
+        return true;
+    }
+
+    bool selectLanguage(TranslationModel *model, QComboBox *combo,
+                        const QString &lang)
+    {
+        const int index = combo->findData(lang);
+        if (index < 0)
+            return false;
+        combo->setCurrentIndex(index);
+        return model->languageFilter() == lang;
+    }
+
+private slots:
+    void deleteLanguageCancelKeepsUnsavedEdits()
+    {
+        QTemporaryDir tempDir;
+        QVERIFY(tempDir.isValid());
+        const QString dbPath = tempDir.filePath(QStringLiteral("catalog.db"));
+        QString error;
+        QVERIFY2(createDatabase(dbPath, &error), qPrintable(error));
+
+        MainWindow window;
+        TranslationModel *model = nullptr;
+        QComboBox *combo = nullptr;
+        QVERIFY2(prepareWindowWithEditedChinese(window, &model, &combo,
+                                                dbPath, &error),
+                 qPrintable(error));
+        QVERIFY(selectLanguage(model, combo, QStringLiteral("en")));
+
+        DialogResponder responder(DialogResponder::Cancel);
+        QVERIFY(QMetaObject::invokeMethod(&window, "onDeleteLanguage",
+                                         Qt::DirectConnection));
+
+        QVERIFY2(responder.unsavedPrompts() >= 1,
+                 "deleting a language did not ask about unsaved edits");
+        QCOMPARE(queryValue(dbPath,
+                            QStringLiteral("SELECT COUNT(*) FROM i18n_message "
+                                           "WHERE lang='en'")),
+                 QStringLiteral("2"));
+        QCOMPARE(queryValue(dbPath,
+                            QStringLiteral("SELECT msgstr FROM i18n_message "
+                                           "WHERE lang='zh-CN' AND ctx='' "
+                                           "AND msgid='File' AND form=0")),
+                 QStringLiteral("zh-File"));
+
+        model->setLanguageFilter(QString());
+        QVERIFY(model->languages().contains(QStringLiteral("en")));
+        QCOMPARE(model->dirtyCount(), 1);
+        QCOMPARE(visibleMsgstr(model, QStringLiteral("zh-CN"),
+                               QStringLiteral("File")),
+                 QStringLiteral("edited-zh"));
+    }
+
+    void deleteLanguageDiscardDropsEditsAndDeletesLanguage()
+    {
+        QTemporaryDir tempDir;
+        QVERIFY(tempDir.isValid());
+        const QString dbPath = tempDir.filePath(QStringLiteral("catalog.db"));
+        QString error;
+        QVERIFY2(createDatabase(dbPath, &error), qPrintable(error));
+
+        MainWindow window;
+        TranslationModel *model = nullptr;
+        QComboBox *combo = nullptr;
+        QVERIFY2(prepareWindowWithEditedChinese(window, &model, &combo,
+                                                dbPath, &error),
+                 qPrintable(error));
+        QVERIFY(selectLanguage(model, combo, QStringLiteral("en")));
+
+        DialogResponder responder(DialogResponder::Discard);
+        QVERIFY(QMetaObject::invokeMethod(&window, "onDeleteLanguage",
+                                         Qt::DirectConnection));
+
+        QVERIFY2(responder.unsavedPrompts() >= 1,
+                 "deleting a language did not ask about unsaved edits");
+        QCOMPARE(queryValue(dbPath,
+                            QStringLiteral("SELECT COUNT(*) FROM i18n_message "
+                                           "WHERE lang='en'")),
+                 QStringLiteral("0"));
+        QCOMPARE(queryValue(dbPath,
+                            QStringLiteral("SELECT msgstr FROM i18n_message "
+                                           "WHERE lang='zh-CN' AND ctx='' "
+                                           "AND msgid='File' AND form=0")),
+                 QStringLiteral("zh-File"));
+        QVERIFY(!model->languages().contains(QStringLiteral("en")));
+        QCOMPARE(model->dirtyCount(), 0);
+
+        model->setLanguageFilter(QString());
+        QCOMPARE(findRow(model, QStringLiteral("en"),
+                         QStringLiteral("File")), -1);
+        QCOMPARE(visibleMsgstr(model, QStringLiteral("zh-CN"),
+                               QStringLiteral("File")),
+                 QStringLiteral("zh-File"));
+    }
+
+    void closeEventCancelKeepsUnsavedEdits()
+    {
+        QTemporaryDir tempDir;
+        QVERIFY(tempDir.isValid());
+        const QString dbPath = tempDir.filePath(QStringLiteral("catalog.db"));
+        QString error;
+        QVERIFY2(createDatabase(dbPath, &error), qPrintable(error));
+
+        MainWindow window;
+        TranslationModel *model = nullptr;
+        QVERIFY2(prepareWindowWithEditedChinese(window, &model, nullptr,
+                                                dbPath, &error),
+                 qPrintable(error));
+
+        DialogResponder responder(DialogResponder::Cancel);
+        const bool closed = window.close();
+
+        QVERIFY2(responder.unsavedPrompts() >= 1,
+                 "closing the window did not ask about unsaved edits");
+        QVERIFY(!closed);
+        QVERIFY(window.isVisible());
+        QCOMPARE(model->dirtyCount(), 1);
+        QCOMPARE(visibleMsgstr(model, QStringLiteral("zh-CN"),
+                               QStringLiteral("File")),
+                 QStringLiteral("edited-zh"));
+        QCOMPARE(queryValue(dbPath,
+                            QStringLiteral("SELECT msgstr FROM i18n_message "
+                                           "WHERE lang='zh-CN' AND ctx='' "
+                                           "AND msgid='File' AND form=0")),
+                 QStringLiteral("zh-File"));
+    }
+
+    void closeEventDiscardClosesWithoutSaving()
+    {
+        QTemporaryDir tempDir;
+        QVERIFY(tempDir.isValid());
+        const QString dbPath = tempDir.filePath(QStringLiteral("catalog.db"));
+        QString error;
+        QVERIFY2(createDatabase(dbPath, &error), qPrintable(error));
+
+        MainWindow window;
+        TranslationModel *model = nullptr;
+        QVERIFY2(prepareWindowWithEditedChinese(window, &model, nullptr,
+                                                dbPath, &error),
+                 qPrintable(error));
+
+        DialogResponder responder(DialogResponder::Discard);
+        const bool closed = window.close();
+
+        QVERIFY2(responder.unsavedPrompts() >= 1,
+                 "closing the window did not ask about unsaved edits");
+        QVERIFY(closed);
+        QVERIFY(!window.isVisible());
+        QCOMPARE(queryValue(dbPath,
+                            QStringLiteral("SELECT msgstr FROM i18n_message "
+                                           "WHERE lang='zh-CN' AND ctx='' "
+                                           "AND msgid='File' AND form=0")),
+                 QStringLiteral("zh-File"));
+    }
+};
+
+QTEST_MAIN(ViewerUnsavedChangesTests)
+#include "test_mainwindow.moc"

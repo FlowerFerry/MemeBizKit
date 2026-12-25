@@ -10,6 +10,7 @@ class QCheckBox;
 class QTableView;
 class QLabel;
 class QAction;
+class QCloseEvent;
 class TranslationModel;
 
 /**
@@ -26,6 +27,9 @@ class MainWindow : public QMainWindow
 
 public:
     explicit MainWindow(QWidget *parent = nullptr);
+
+protected:
+    void closeEvent(QCloseEvent *event) override;
 
 private slots:
     void onOpen();
