@@ -261,11 +261,21 @@ bool TranslationModel::submitChanges(QString *error)
         return false;
     }
 
-    db.transaction();
+    // R31: a failed BEGIN must not fall through to a non-transactional write.
+    if (!db.transaction()) {
+        if (error) *error = db.lastError().text();
+        db.close();
+        QSqlDatabase::removeDatabase("i18n_viewer_submit");
+        return false;
+    }
 
     QSqlQuery q(db);
+    // R31: include the original translation in the WHERE clause so a row that
+    // was modified or deleted by another process (e.g. i18n_tool import
+    // --prune) is detected instead of a silent zero-row UPDATE.
     q.prepare("UPDATE i18n_message SET msgstr = ? "
-              "WHERE lang = ? AND ctx = ? AND msgid = ? AND form = ?");
+              "WHERE lang = ? AND ctx = ? AND msgid = ? AND form = ? "
+              "  AND msgstr = ?");
 
     int updated = 0;
     for (int i = 0; i < m_rows.size(); ++i) {
@@ -278,21 +288,40 @@ bool TranslationModel::submitChanges(QString *error)
         q.bindValue(2, r.ctx);
         q.bindValue(3, r.msgid);
         q.bindValue(4, r.form);
+        q.bindValue(5, m_original[i].msgstr);
 
         if (!q.exec()) {
+            const QString dbError = q.lastError().text();
             db.rollback();
             db.close();
             QSqlDatabase::removeDatabase("i18n_viewer_submit");
-            if (error) *error = q.lastError().text();
+            if (error) *error = dbError;
+            return false;
+        }
+
+        if (q.numRowsAffected() != 1) {
+            // The row was deleted or its stored translation changed after it
+            // was loaded into the model.  Roll back every row so neither the
+            // database nor the local edit buffer is left half-updated.
+            db.rollback();
+            db.close();
+            QSqlDatabase::removeDatabase("i18n_viewer_submit");
+            if (error) {
+                *error = QString("Conflict saving row (lang=%1, ctx=%2, msgid=%3, form=%4): "
+                                 "the row was modified or deleted by another process.")
+                             .arg(r.lang).arg(r.ctx).arg(r.msgid).arg(r.form);
+            }
             return false;
         }
         ++updated;
     }
 
     if (!db.commit()) {
+        const QString dbError = db.lastError().text();
+        db.rollback();
         db.close();
         QSqlDatabase::removeDatabase("i18n_viewer_submit");
-        if (error) *error = db.lastError().text();
+        if (error) *error = dbError;
         return false;
     }
 

@@ -69,6 +69,9 @@ bool createDatabase(const QString &path, QString *error)
                 QStringLiteral(
                     "INSERT INTO i18n_message(lang, ctx, msgid, form, msgstr) "
                     "VALUES ('zh-CN', '', 'File', 0, 'zh-File')"),
+                QStringLiteral(
+                    "INSERT INTO i18n_message(lang, ctx, msgid, form, msgstr) "
+                    "VALUES ('zh-CN', '', 'Open', 0, 'zh-Open')"),
             };
 
             ok = true;
@@ -130,6 +133,39 @@ QString visibleMsgstr(TranslationModel *model, const QString &lang,
         return QStringLiteral("<missing row>");
     const TranslationRow *r = model->rowAt(row);
     return r ? r->msgstr : QStringLiteral("<null row>");
+}
+
+bool editRow(TranslationModel *model, const QString &lang, const QString &msgid,
+             const QString &text)
+{
+    const int row = findRow(model, lang, msgid);
+    if (row < 0)
+        return false;
+    const QModelIndex index = model->index(row, TranslationModel::ColMsgstr);
+    return model->setData(index, text, Qt::EditRole);
+}
+
+bool executeExternalSql(const QString &path, const QString &sql, QString *error)
+{
+    const QString connection = uniqueConnectionName("external");
+    bool ok = false;
+    {
+        QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"),
+                                                     connection);
+        db.setDatabaseName(path);
+        if (!db.open()) {
+            if (error)
+                *error = db.lastError().text();
+        } else {
+            QSqlQuery query(db);
+            ok = query.exec(sql);
+            if (!ok && error)
+                *error = query.lastError().text();
+            db.close();
+        }
+    }
+    QSqlDatabase::removeDatabase(connection);
+    return ok;
 }
 
 } // namespace
@@ -420,6 +456,157 @@ private slots:
                                            "WHERE lang='zh-CN' AND ctx='' "
                                            "AND msgid='File' AND form=0")),
                  QStringLiteral("zh-File"));
+    }
+
+    // ------------------------------------------------------------------
+    // submitChanges must detect rows deleted or modified by another
+    // connection and keep local edits dirty on conflict.
+    // ------------------------------------------------------------------
+
+    void submitChangesWritesEditedRow()
+    {
+        QTemporaryDir tempDir;
+        QVERIFY(tempDir.isValid());
+        const QString dbPath = tempDir.filePath(QStringLiteral("catalog.db"));
+        QString error;
+        QVERIFY2(createDatabase(dbPath, &error), qPrintable(error));
+
+        TranslationModel model;
+        QVERIFY2(model.openDatabase(dbPath, &error), qPrintable(error));
+        QVERIFY(editRow(&model, QStringLiteral("zh-CN"),
+                        QStringLiteral("File"), QStringLiteral("edited-zh")));
+        QCOMPARE(model.dirtyCount(), 1);
+
+        error.clear();
+        QVERIFY2(model.submitChanges(&error), qPrintable(error));
+        QVERIFY(error.isEmpty());
+        QCOMPARE(model.dirtyCount(), 0);
+        QCOMPARE(queryValue(dbPath,
+                            QStringLiteral("SELECT msgstr FROM i18n_message "
+                                           "WHERE lang='zh-CN' AND ctx='' "
+                                           "AND msgid='File' AND form=0")),
+                 QStringLiteral("edited-zh"));
+    }
+
+    void submitChangesDetectsExternallyDeletedRow()
+    {
+        QTemporaryDir tempDir;
+        QVERIFY(tempDir.isValid());
+        const QString dbPath = tempDir.filePath(QStringLiteral("catalog.db"));
+        QString error;
+        QVERIFY2(createDatabase(dbPath, &error), qPrintable(error));
+
+        TranslationModel model;
+        QVERIFY2(model.openDatabase(dbPath, &error), qPrintable(error));
+        QVERIFY(editRow(&model, QStringLiteral("zh-CN"),
+                        QStringLiteral("File"), QStringLiteral("edited-zh")));
+        QCOMPARE(model.dirtyCount(), 1);
+
+        QVERIFY2(executeExternalSql(
+                     dbPath,
+                     QStringLiteral("DELETE FROM i18n_message "
+                                    "WHERE lang='zh-CN' AND ctx='' "
+                                    "AND msgid='File' AND form=0"),
+                     &error),
+                 qPrintable(error));
+
+        error.clear();
+        QVERIFY2(!model.submitChanges(&error),
+                 "submitChanges reported success for an externally deleted row");
+        QVERIFY2(!error.isEmpty(), "conflict error message is empty");
+        QCOMPARE(model.dirtyCount(), 1);
+        QCOMPARE(visibleMsgstr(&model, QStringLiteral("zh-CN"),
+                               QStringLiteral("File")),
+                 QStringLiteral("edited-zh"));
+        QCOMPARE(queryValue(dbPath,
+                            QStringLiteral("SELECT COUNT(*) FROM i18n_message "
+                                           "WHERE lang='zh-CN' AND ctx='' "
+                                           "AND msgid='File' AND form=0")),
+                 QStringLiteral("0"));
+    }
+
+    void submitChangesDetectsExternallyModifiedRow()
+    {
+        QTemporaryDir tempDir;
+        QVERIFY(tempDir.isValid());
+        const QString dbPath = tempDir.filePath(QStringLiteral("catalog.db"));
+        QString error;
+        QVERIFY2(createDatabase(dbPath, &error), qPrintable(error));
+
+        TranslationModel model;
+        QVERIFY2(model.openDatabase(dbPath, &error), qPrintable(error));
+        QVERIFY(editRow(&model, QStringLiteral("zh-CN"),
+                        QStringLiteral("File"), QStringLiteral("edited-zh")));
+        QCOMPARE(model.dirtyCount(), 1);
+
+        QVERIFY2(executeExternalSql(
+                     dbPath,
+                     QStringLiteral("UPDATE i18n_message SET msgstr='external-zh' "
+                                    "WHERE lang='zh-CN' AND ctx='' "
+                                    "AND msgid='File' AND form=0"),
+                     &error),
+                 qPrintable(error));
+
+        error.clear();
+        QVERIFY2(!model.submitChanges(&error),
+                 "submitChanges reported success after an external modification");
+        QVERIFY2(!error.isEmpty(), "conflict error message is empty");
+        QCOMPARE(model.dirtyCount(), 1);
+        QCOMPARE(visibleMsgstr(&model, QStringLiteral("zh-CN"),
+                               QStringLiteral("File")),
+                 QStringLiteral("edited-zh"));
+        QCOMPARE(queryValue(dbPath,
+                            QStringLiteral("SELECT msgstr FROM i18n_message "
+                                           "WHERE lang='zh-CN' AND ctx='' "
+                                           "AND msgid='File' AND form=0")),
+                 QStringLiteral("external-zh"));
+    }
+
+    void submitChangesRollsBackAllRowsOnConflict()
+    {
+        QTemporaryDir tempDir;
+        QVERIFY(tempDir.isValid());
+        const QString dbPath = tempDir.filePath(QStringLiteral("catalog.db"));
+        QString error;
+        QVERIFY2(createDatabase(dbPath, &error), qPrintable(error));
+
+        TranslationModel model;
+        QVERIFY2(model.openDatabase(dbPath, &error), qPrintable(error));
+        QVERIFY(editRow(&model, QStringLiteral("zh-CN"),
+                        QStringLiteral("File"), QStringLiteral("edited-zh")));
+        QVERIFY(editRow(&model, QStringLiteral("zh-CN"),
+                        QStringLiteral("Open"), QStringLiteral("edited-zh-open")));
+        QCOMPARE(model.dirtyCount(), 2);
+
+        QVERIFY2(executeExternalSql(
+                     dbPath,
+                     QStringLiteral("UPDATE i18n_message SET msgstr='external-open' "
+                                    "WHERE lang='zh-CN' AND ctx='' "
+                                    "AND msgid='Open' AND form=0"),
+                     &error),
+                 qPrintable(error));
+
+        error.clear();
+        QVERIFY2(!model.submitChanges(&error),
+                 "submitChanges reported success despite one conflicting row");
+        QVERIFY2(!error.isEmpty(), "conflict error message is empty");
+        QCOMPARE(model.dirtyCount(), 2);
+        QCOMPARE(visibleMsgstr(&model, QStringLiteral("zh-CN"),
+                               QStringLiteral("File")),
+                 QStringLiteral("edited-zh"));
+        QCOMPARE(visibleMsgstr(&model, QStringLiteral("zh-CN"),
+                               QStringLiteral("Open")),
+                 QStringLiteral("edited-zh-open"));
+        QCOMPARE(queryValue(dbPath,
+                            QStringLiteral("SELECT msgstr FROM i18n_message "
+                                           "WHERE lang='zh-CN' AND ctx='' "
+                                           "AND msgid='File' AND form=0")),
+                 QStringLiteral("zh-File"));
+        QCOMPARE(queryValue(dbPath,
+                            QStringLiteral("SELECT msgstr FROM i18n_message "
+                                           "WHERE lang='zh-CN' AND ctx='' "
+                                           "AND msgid='Open' AND form=0")),
+                 QStringLiteral("external-open"));
     }
 };
 
