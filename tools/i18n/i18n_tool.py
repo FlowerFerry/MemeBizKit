@@ -407,7 +407,9 @@ def cmd_check(args):
         return 1
 
     header = get_header(po_entries)
-    lang = header.get("Language", "unknown")
+    # R29: normalize before plural-rule inference so zh_CN / zh-CN map to the
+    # same language (and the printed name matches import/stats).
+    lang = normalize_lang(header.get("Language", "unknown"))
     plural_rule = header.get("Plural-Forms", "") or guess_plural_rule(lang)
     nplurals = plural_form_count(plural_rule, lang)
 
@@ -482,8 +484,11 @@ def cmd_stats(args):
     print(f"Database: {args.db}")
     print(f"Languages: {len(langs)}\n")
 
+    # R29: normalize the filter (and the stored code) so --lang zh_CN matches
+    # the normalized zh-CN rows written by import.
+    lang_filter = normalize_lang(args.lang) if args.lang else ""
     for (lang,) in langs:
-        if args.lang and lang != args.lang:
+        if lang_filter and normalize_lang(lang) != lang_filter:
             continue
 
         # Query entry count for this language
