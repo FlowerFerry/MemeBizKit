@@ -2,7 +2,7 @@
 # -E filters (or a broken add_subdirectory) can report success while testing
 # nothing, so CI runs:
 
-#   ctest --test-dir <build> -C <config> -N
+#   ctest --test-dir <build> -C <config> -E tests_not_configured -N
 
 # through this script and fails when the discovered test count is too low or
 # a required test name is missing.
@@ -15,19 +15,20 @@ if(NOT DEFINED CONFIG)
 endif()
 set(REQUIRED_TESTS
     "unit_test"
+    "test_i18n_no_sqlite"
     "test_lmdb_id_mapper_read_lifetime"
     "test_sqlite3_sequence_lifecycle"
     "test_mkhmap"
     "test_nested_hmap"
 )
-set(MIN_TESTS 5)
+list(LENGTH REQUIRED_TESTS MIN_TESTS)
 
 if(NOT CMAKE_CTEST_COMMAND)
     find_program(CMAKE_CTEST_COMMAND NAMES ctest REQUIRED)
 endif()
 
 execute_process(
-    COMMAND "${CMAKE_CTEST_COMMAND}" --test-dir "${BUILD_DIR}" -C "${CONFIG}" -N
+    COMMAND "${CMAKE_CTEST_COMMAND}" --test-dir "${BUILD_DIR}" -C "${CONFIG}" -E tests_not_configured -N
     OUTPUT_VARIABLE _out
     ERROR_VARIABLE _err
     RESULT_VARIABLE _rc

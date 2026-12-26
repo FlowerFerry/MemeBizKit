@@ -8,6 +8,7 @@
 #include <atomic>
 #include <chrono>
 #include <memory>
+#include <string>
 #include <thread>
 
 // ============================================================================
@@ -256,6 +257,95 @@ outcome::checked<std::shared_ptr<uvbasic_client>, mgpp::err> make_client(int _ve
 }
 
 } // namespace
+
+TEST_CASE("paho options - toggling TLS preserves endpoint and keeps copies independent", "[paho_options]")
+{
+    struct endpoint {
+        const char* plain;
+        const char* secure;
+    };
+    const endpoint endpoints[] = {
+        {"tcp://example.test:1883", "ssl://example.test:1883"},
+        {"ws://example.test:8080/mqtt", "wss://example.test:8080/mqtt"}
+    };
+    for (const auto& url : endpoints) {
+        CAPTURE(url.plain);
+        connect_options options;
+        options.set_server_url(url.plain);
+        ssl_options tls;
+        tls.set_trust_store("first.pem");
+        options.set_ssl(tls);
+        CHECK(options.server_url() == url.secure);
+
+        auto copy = options;
+        REQUIRE(copy.ssl());
+        copy.ssl()->set_trust_store("second.pem");
+        REQUIRE(options.ssl());
+        CHECK(options.ssl()->trust_store() == "first.pem");
+        options.ssl_clear();
+        CHECK(options.server_url() == url.plain);
+        CHECK(copy.server_url() == url.secure);
+        copy = options;
+        CHECK_FALSE(copy.ssl());
+        CHECK(copy.server_url() == url.plain);
+    }
+}
+
+TEST_CASE("paho options - connection snapshots own their native TLS configuration", "[paho_options]")
+{
+    auto options = make_connect_options(MQTTVERSION_5, "reader");
+    ssl_options tls;
+    tls.set_trust_store("roots.pem");
+    tls.set_ssl_version(mmbkpp::paho_mqtt::ssl_version::tlsv1_2);
+    options.set_ssl(tls);
+    connect_native_options live;
+    live.assign(options);
+    connect_native_options snapshot(live);
+    REQUIRE(snapshot.ssl());
+    REQUIRE(snapshot.raw().ssl == &snapshot.ssl()->raw());
+    REQUIRE(snapshot.raw().ssl != live.raw().ssl);
+
+    live.ssl()->set_trust_store("new.pem");
+    live.ssl_clear();
+    live.set_username("");
+    live.set_password("");
+    CHECK(live.raw().ssl == nullptr);
+    CHECK(live.raw().username == nullptr);
+    CHECK(live.raw().password == nullptr);
+    REQUIRE(snapshot.raw().username);
+    REQUIRE(snapshot.raw().password);
+    REQUIRE(snapshot.raw().ssl->trustStore);
+    CHECK(std::string(snapshot.raw().username) == "reader");
+    CHECK(std::string(snapshot.raw().password) == "pw");
+    CHECK(std::string(snapshot.raw().ssl->trustStore) == "roots.pem");
+    CHECK(snapshot.raw().ssl->sslVersion == MQTT_SSL_VERSION_TLS_1_2);
+}
+
+TEST_CASE("paho client - enabling TLS after creation wires callbacks and v5 disconnect reason", "[paho_options]")
+{
+    reset_mock();
+    auto created = make_client(MQTTVERSION_5);
+    REQUIRE(created);
+    auto& client = *created.value();
+    auto options = make_connect_options(MQTTVERSION_5, "user");
+    options.set_ssl(ssl_options{});
+    REQUIRE(client.set_conn_opts(options).ok());
+    const auto* tls = client.connect_opts().raw().ssl;
+    REQUIRE(tls);
+    CHECK(tls->ssl_error_cb != nullptr);
+    CHECK(tls->ssl_error_context == &client);
+    CHECK(tls->ssl_psk_cb != nullptr);
+    CHECK(tls->ssl_psk_context == &client);
+
+    disconnect_options disconnect;
+    disconnect.timeout_ = 75;
+    disconnect.reasonCode_ = MQTTREASONCODE_UNSPECIFIED_ERROR;
+    REQUIRE(client.set_disconn_opts(disconnect).ok());
+    const auto& raw = client.disconnect_opts().raw();
+    CHECK(raw.struct_version == 1);
+    CHECK(raw.timeout == 75);
+    CHECK(raw.reasonCode == MQTTREASONCODE_UNSPECIFIED_ERROR);
+}
 
 TEST_CASE("paho_async_client - R25: set_conn_opts cannot modify options during an in-flight connect", "[paho_async_client]")
 {

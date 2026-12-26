@@ -7,6 +7,22 @@ on:
     branches: [main, master, develop]
 
 jobs:
+  linux-qt-viewer:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Qt and virtual display
+        run: sudo apt-get update && sudo apt-get install -y qtbase5-dev libqt5sql5-sqlite xvfb xauth
+      - name: Build viewer tests
+        run: |
+          mkdir build_viewer
+          cd build_viewer
+          qmake ../tools/i18n/viewer/tests/viewer_tests.pro
+          make -j2
+      - name: Test viewer
+        timeout-minutes: 3
+        run: xvfb-run -a ./build_viewer/viewer_tests
+
   win-msvc-x64:
     runs-on: windows-latest
     steps:
@@ -75,6 +91,8 @@ jobs:
         run: cmake -D BUILD_DIR=build -D CONFIG=Release -P tools/ci_tests/check_ctest_discovery.cmake
       - name: Run i18n extractor tests
         run: python3 -m unittest discover -s tools/i18n/tests -v
+      - name: Check test layout
+        run: python3 -m unittest discover -s tools/ci_tests -v
 
   linux-gcc-x86:
     runs-on: ubuntu-latest

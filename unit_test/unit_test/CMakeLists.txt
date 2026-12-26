@@ -306,6 +306,8 @@ endif()
 # ---------------------------------------------------------------------------
 set(SRC_FILES
     main.cpp
+    test_app_helpers.cpp
+    test_passive_timer.cpp
     test_object_factory.cpp
     test_object_registrar.cpp
     test_request_handler.cpp
@@ -320,11 +322,17 @@ set(SRC_FILES
     test_mkhmap.cpp
     test_dkhmap.cpp
     test_paho_async_client.cpp
+    test_adapters.cpp
+    test_uvw.cpp
     test_public_header_linkage_a.cpp
     test_public_header_linkage_b.cpp
 )
 
 add_executable(${PROJECT_NAME} ${SRC_FILES})
+
+# Only the adapter tests should see the stand-ins for optional libraries.
+set_source_files_properties(test_adapters.cpp PROPERTIES
+    INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/mock_adapters")
 
 target_compile_features(${PROJECT_NAME} PRIVATE cxx_std_17)
 target_compile_definitions(${PROJECT_NAME} PRIVATE
@@ -378,6 +386,34 @@ add_custom_command(
 # Register the suite with CTest, otherwise "ctest" only sees the placeholder
 # test that the MemeString dependency adds when its own tests are disabled.
 add_test(NAME unit_test COMMAND unit_test)
+
+# Keep the in-memory catalog in a separate executable: mixing feature macros
+# in one binary would violate the ODR and hide accidental SQLite references.
+add_executable(test_i18n_no_sqlite main.cpp test_i18n_memory.cpp)
+target_compile_features(test_i18n_no_sqlite PRIVATE cxx_std_17)
+target_compile_definitions(test_i18n_no_sqlite PRIVATE MMBKPP_I18N_ENABLE_SQLITE=0)
+target_include_directories(test_i18n_no_sqlite PRIVATE
+    ${memestring_SOURCE_DIR}/include
+    ${memeutils_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../include
+)
+target_link_libraries(test_i18n_no_sqlite PRIVATE Catch2::Catch2 ${MEMESTRING_PROJECT_NAME})
+if(MSVC)
+    target_compile_options(test_i18n_no_sqlite PRIVATE /utf-8)
+endif()
+if(ANDROID)
+    target_link_libraries(test_i18n_no_sqlite PRIVATE log)
+endif()
+set_target_properties(test_i18n_no_sqlite PROPERTIES
+    BUILD_WITH_INSTALL_RPATH TRUE
+    INSTALL_RPATH "$ORIGIN"
+)
+add_custom_command(TARGET test_i18n_no_sqlite POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        $<TARGET_FILE:${MEMESTRING_PROJECT_NAME}>
+        $<TARGET_FILE_DIR:test_i18n_no_sqlite>
+)
+add_test(NAME test_i18n_no_sqlite COMMAND test_i18n_no_sqlite)
 
 # R11 read-transaction lifetime regression: this translation unit instantiates
 # the mapper with test-local abort instrumentation, so keep it in its own

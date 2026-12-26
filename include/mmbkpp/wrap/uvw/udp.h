@@ -27,12 +27,9 @@ namespace mmbkpp {
 #ifndef MMBKPP_WRAP_UVW_3_0_DISABLED
         sockaddr_storage storage;
         memset(&storage, 0, sizeof(storage));
-        if (uv_ip4_addr(_host.data(), _port, (sockaddr_in*)&storage) == 0)
-        {
-        }
-        else if (uv_ip6_addr(_host.data(), _port, (sockaddr_in6*)&storage) == 0)
-        {
-        }
+        if (uv_ip4_addr(_host.data(), _port, (sockaddr_in*)&storage) != 0 &&
+            uv_ip6_addr(_host.data(), _port, (sockaddr_in6*)&storage) != 0)
+            return UV_EINVAL;
         return _hdl.bind(*((sockaddr*)&storage), _flags);
 #else
         return _hdl.bind<uvw::IPv4>(_host, _port, _flags);

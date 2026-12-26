@@ -13,6 +13,7 @@
 #include <thread>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
 
 namespace fs = ghc::filesystem;
 
@@ -148,6 +149,76 @@ TEST_CASE("sqlite3_hdl - do_writes transaction", "[sqlite3_hdl]")
     
     hdl.reset();
     fs::remove(db_path);
+}
+
+TEST_CASE("sqlite3_hdl - a failed batch rolls back and releases its transaction", "[sqlite3_hdl]")
+{
+    auto opened = mmbkpp::strg::sqlite3_hdl::open(":memory:");
+    REQUIRE(opened);
+    auto& db = *opened.value();
+    REQUIRE(db.do_write("PRAGMA foreign_keys = ON;"
+                        "CREATE TABLE parent(id INTEGER PRIMARY KEY);"
+                        "CREATE TABLE child(id INTEGER REFERENCES parent(id)"
+                        " DEFERRABLE INITIALLY DEFERRED);").ok());
+
+    SECTION("a later statement fails") {
+        auto err = db.do_writes([&](sqlite3*) {
+            REQUIRE(db.do_write("INSERT INTO parent VALUES (1)").ok());
+            return db.do_write("INSERT INTO parent VALUES (1)");
+        });
+        REQUIRE_FALSE(err.ok());
+    }
+    SECTION("the callback throws") {
+        auto batch = [&](sqlite3*) -> mgpp::err {
+            REQUIRE(db.do_write("INSERT INTO parent VALUES (1)").ok());
+            throw std::runtime_error("cancel batch");
+        };
+        REQUIRE_THROWS_AS(db.do_writes(batch), std::runtime_error);
+    }
+    SECTION("a deferred foreign key fails only at commit") {
+        auto err = db.do_writes([&](sqlite3*) {
+            auto inserted = db.do_write("INSERT INTO child VALUES (1)");
+            REQUIRE(inserted.ok());
+            return inserted;
+        });
+        REQUIRE_FALSE(err.ok());
+    }
+
+    REQUIRE(sqlite3_get_autocommit(db.native()) != 0);
+    std::string rows;
+    REQUIRE(db.do_read("SELECT (SELECT count(*) FROM parent) + (SELECT count(*) FROM child)",
+                       [&](int, char** values, char**) { rows = values[0]; return 0; }).ok());
+    CHECK(rows == "0");
+    REQUIRE(db.do_writes([&](sqlite3*) { return db.do_write("INSERT INTO parent VALUES (1)"); }).ok());
+}
+
+TEST_CASE("sqlite3_hdl - busy retries start with a clean transaction", "[sqlite3_hdl]")
+{
+    using namespace std::chrono_literals;
+    auto opened = mmbkpp::strg::sqlite3_hdl::open_to_shared(":memory:");
+    REQUIRE(opened);
+    auto& db = *opened.value();
+    REQUIRE(db.do_write_wait_for("CREATE TABLE items(id INTEGER PRIMARY KEY)", 0ms).ok());
+
+    int attempts = 0;
+    auto write = [&](sqlite3*) {
+        REQUIRE(db.do_write("INSERT INTO items VALUES (1)").ok());
+        if (++attempts == 1)
+            return mgpp::err{MGEC__DATABASE_BUSY, "retry this batch"};
+        return mgpp::err::make_ok();
+    };
+    SECTION("retry after a transient failure") {
+        REQUIRE(db.do_writes_wait_for(5s, write).ok());
+        CHECK(attempts == 2);
+    }
+    SECTION("zero timeout allows only the initial attempt") {
+        REQUIRE(db.do_writes_wait_for(0ms, write).code() == MGEC__DATABASE_BUSY);
+        CHECK(attempts == 1);
+    }
+    int rows = 0;
+    REQUIRE(db.do_read_wait_for("SELECT id FROM items", 0ms,
+                [&](int, char**, char**) { ++rows; return 0; }).ok());
+    CHECK(rows == attempts - 1);
 }
 
 namespace {

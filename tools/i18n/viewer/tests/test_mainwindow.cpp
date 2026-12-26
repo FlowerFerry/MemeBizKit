@@ -458,6 +458,103 @@ private slots:
                  QStringLiteral("zh-File"));
     }
 
+    void revertRestoresHiddenEditsAndReappliesFilters()
+    {
+        QTemporaryDir tempDir;
+        QVERIFY(tempDir.isValid());
+        const QString dbPath = tempDir.filePath(QStringLiteral("catalog.db"));
+        QString error;
+        QVERIFY2(createDatabase(dbPath, &error), qPrintable(error));
+
+        TranslationModel model;
+        QVERIFY2(model.openDatabase(dbPath, &error), qPrintable(error));
+        const QString zh = QStringLiteral("zh-CN");
+        const QString en = QStringLiteral("en");
+        const QString file = QStringLiteral("File");
+        QVERIFY(editRow(&model, en, file, QStringLiteral("")));
+        QVERIFY(editRow(&model, zh, file, QStringLiteral("")));
+        model.setOnlyEmpty(true);
+        QCOMPARE(model.rowCount(), 2);
+        model.setLanguageFilter(zh);
+        model.setTextFilter(QStringLiteral("fIlE"));
+        QCOMPARE(model.rowCount(), 1);
+        QCOMPARE(model.rowAt(0)->lang, zh);
+        QCOMPARE(model.dirtyCount(), 2);
+        QCOMPARE(model.stats().value(en).empty, 1);
+        QCOMPARE(model.stats().value(zh).total, 2);
+
+        model.revertChanges();
+        QVERIFY(!model.hasChanges());
+        QCOMPARE(model.rowCount(), 0);
+        QCOMPARE(model.stats().value(en).empty, 0);
+        model.setOnlyEmpty(false);
+        QCOMPARE(model.rowCount(), 1);
+        QCOMPARE(visibleMsgstr(&model, zh, file), QStringLiteral("zh-File"));
+        model.setLanguageFilter(QString());
+        QCOMPARE(visibleMsgstr(&model, en, file), QStringLiteral("en-File"));
+    }
+
+    void submitHiddenPluralEditTargetsOnlyItsContextAndForm()
+    {
+        QTemporaryDir tempDir;
+        QVERIFY(tempDir.isValid());
+        const QString dbPath = tempDir.filePath(QStringLiteral("catalog.db"));
+        QString error;
+        QVERIFY2(createDatabase(dbPath, &error), qPrintable(error));
+        // Identical original translations make a missing ctx or form in the
+        // UPDATE predicate observable even with optimistic conflict checks.
+        QVERIFY2(executeExternalSql(dbPath, QStringLiteral(
+            "INSERT INTO i18n_message(lang,ctx,msgid,form,msgstr) VALUES "
+            "('en','menu','File',0,'same'), ('en','menu','File',1,'same'), "
+            "('en','toolbar','File',1,'same')"), &error), qPrintable(error));
+
+        TranslationModel model;
+        QVERIFY2(model.openDatabase(dbPath, &error), qPrintable(error));
+        model.setTextFilter(QStringLiteral("MENU"));
+        QCOMPARE(model.rowCount(), 2);
+        QCOMPARE(model.rowAt(1)->form, 1);
+        QVERIFY(model.setData(model.index(1, TranslationModel::ColMsgstr),
+                              QStringLiteral("Files")));
+        model.setLanguageFilter(QStringLiteral("zh-CN"));
+        QCOMPARE(model.rowCount(), 0);
+        QVERIFY2(model.submitChanges(&error), qPrintable(error));
+        QVERIFY(!model.hasChanges());
+
+        QVERIFY2(model.reload(&error), qPrintable(error));
+        QCOMPARE(model.rowCount(), 0);
+        model.setLanguageFilter(QString());
+        QCOMPARE(model.rowCount(), 2);
+        QCOMPARE(model.rowAt(0)->msgstr, QStringLiteral("same"));
+        QCOMPARE(model.rowAt(1)->msgstr, QStringLiteral("Files"));
+        model.setTextFilter(QStringLiteral("toolbar"));
+        QCOMPARE(model.rowCount(), 1);
+        QCOMPARE(model.rowAt(0)->msgstr, QStringLiteral("same"));
+    }
+
+    void deleteLanguageRollsBackMessagesWhenMetadataDeleteFails()
+    {
+        QTemporaryDir tempDir;
+        QVERIFY(tempDir.isValid());
+        const QString dbPath = tempDir.filePath(QStringLiteral("catalog.db"));
+        QString error;
+        QVERIFY2(createDatabase(dbPath, &error), qPrintable(error));
+        QVERIFY2(executeExternalSql(dbPath, QStringLiteral(
+            "CREATE TRIGGER keep_language BEFORE DELETE ON i18n_language "
+            "BEGIN SELECT RAISE(ABORT, 'language in use'); END"), &error),
+            qPrintable(error));
+
+        TranslationModel model;
+        QVERIFY2(model.openDatabase(dbPath, &error), qPrintable(error));
+        const QString en = QStringLiteral("en");
+        QVERIFY(!model.deleteLanguage(en, &error));
+        QVERIFY(!error.isEmpty());
+        QVERIFY(model.languages().contains(en));
+        QCOMPARE(model.stats().value(en).total, 2);
+        QCOMPARE(queryValue(dbPath, QStringLiteral(
+            "SELECT COUNT(*) FROM i18n_message JOIN i18n_language USING(lang) "
+            "WHERE lang='en'")), QStringLiteral("2"));
+    }
+
     // ------------------------------------------------------------------
     // submitChanges must detect rows deleted or modified by another
     // connection and keep local edits dirty on conflict.

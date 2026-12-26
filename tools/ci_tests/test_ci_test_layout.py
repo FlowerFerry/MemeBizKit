@@ -25,7 +25,9 @@ CI_WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
 CONTAINER_TESTS = ("test_mkhmap", "test_nested_hmap")
 REQUIRED_TEST_NAMES = (
     "unit_test",
+    "test_i18n_no_sqlite",
     "test_lmdb_id_mapper_read_lifetime",
+    "test_sqlite3_sequence_lifecycle",
     "test_mkhmap",
     "test_nested_hmap",
 )
@@ -336,16 +338,26 @@ class CiTestLayoutTests(unittest.TestCase):
             f"(discovered: {sorted(self.test_names)})",
         )
 
-    def test_discovered_test_count_covers_required_suites(self):
+    def test_all_required_suites_are_registered(self):
         for name in REQUIRED_TEST_NAMES:
             with self.subTest(test=name):
                 self.assertIn(name, self.test_names)
-        self.assertGreaterEqual(
-            len(self.test_names),
-            5,
-            "expected at least unit_test, lmdb lifetime, test_mkhmap, "
-            f"test_nested_hmap and an isolated sqlite lifecycle test; got {sorted(self.test_names)}",
+
+    def test_tracked_test_sources_are_built_by_registered_suites(self):
+        if not (ROOT / ".git").exists():
+            self.skipTest("git metadata is unavailable")
+        # Count checked-in tests only, so local experiments need no CMake entry.
+        paths = subprocess.check_output(
+            ["git", "ls-files", "--", "unit_test/unit_test/test_*.cpp"],
+            cwd=ROOT, text=True,
         )
+        registered = {
+            source
+            for name in self.test_names
+            for source in self.targets.get(name, ())
+        }
+        missing = [p for p in paths.splitlines() if (ROOT / p).resolve() not in registered]
+        self.assertFalse(missing, f"test sources absent from CTest targets: {missing}")
 
     def test_public_headers_have_multi_tu_link_coverage(self):
         missing = []

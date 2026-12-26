@@ -2,6 +2,50 @@
 #include <catch2/catch.hpp>
 #include <mmbkpp/container/nested_hmap.hpp>
 
+TEST_CASE("nested_hmap - a missing key at any depth leaves the tree unchanged", "[nested_hmap]")
+{
+    mmbkpp::container::nested_hmap<int, int, int, int> tree;
+    tree[1][2][3] = 0;
+    const auto& view = tree;
+
+    CHECK(view.value_or(-1, 1, 2, 3) == 0);
+    CHECK(view.get(9, 2, 3) == nullptr);
+    CHECK(tree.get(1, 9, 3) == nullptr);
+    CHECK(view.get(1, 2, 9) == nullptr);
+    CHECK(view.value_or(-1, 1, 9, 3) == -1);
+    CHECK_THROWS_AS(view[1][9][3], std::out_of_range);
+    CHECK_THROWS_AS(view[1][2][9], std::out_of_range);
+    CHECK(view.size() == 1);
+    CHECK(view[1].size() == 1);
+    CHECK(view[1][2].size() == 1);
+
+    auto* value = tree.get(1, 2, 3);
+    REQUIRE(value != nullptr);
+    *value = 42;
+    CHECK(view[1][2][3] == 42);
+}
+
+TEST_CASE("nested_layered_hmap - custom key equality applies only to its own layer", "[nested_hmap]")
+{
+    using namespace mmbkpp::container;
+    struct parity_hash {
+        size_t operator()(unsigned key) const { return key % 2; }
+    };
+    struct parity_equal {
+        bool operator()(unsigned a, unsigned b) const { return a % 2 == b % 2; }
+    };
+    using parity = nested_hmap_layer<unsigned, parity_hash, parity_equal>;
+    nested_layered_hmap<std::unordered_map, int, parity, nested_hmap_layer<unsigned>> tree;
+    tree[1][1] = 10;
+    tree[3][3] = 30;
+    tree[2][1] = 20;
+    REQUIRE(tree.size() == 2);
+    CHECK(tree.value_or(-1, 5, 1) == 10);
+    CHECK(tree.value_or(-1, 1, 3) == 30);
+    CHECK(tree.value_or(-1, 4, 1) == 20);
+    CHECK(tree.value_or(-1, 2, 3) == -1);
+}
+
 TEST_CASE("nested_hmap basic operations", "[nested_hmap]") {
     using map_t = mmbkpp::container::nested_hmap<int, std::string, int>;
     map_t m;
