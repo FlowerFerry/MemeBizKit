@@ -43,6 +43,32 @@ jobs:
         run: cmake -B build -S unit_test -DCMAKE_BUILD_TYPE=Release
       - name: Build
         run: cmake --build build
+      - name: Verify SQLite Linux flock and cross-process access
+        shell: bash
+        timeout-minutes: 5
+        run: |
+          bin=build/unit_test/test_sqlite3_sequence_lifecycle
+          # Catch2 v2 returns the number of matching tests as its exit code.
+          count=0
+          cases=$("$bin" --list-test-names-only '[seq_locks]') || count=$?
+          printf '%s\n' "$cases"
+          if (( count < 9 )) || [[ "$count" != "$(wc -l <<< "$cases")" ]]; then
+            echo "::error::Expected at least 9 SQLite lock tests, discovery returned $count"
+            exit 1
+          fi
+          for expected in 'Linux flock' 'a second process' 'concurrent creators'; do
+            if ! grep -Fq "$expected" <<< "$cases"; then
+              echo "::error::Missing SQLite lock test matching '$expected'"
+              exit 1
+            fi
+          done
+
+          echo '### SQLite Linux file locks' >> "$GITHUB_STEP_SUMMARY"
+          for seed in 115 608 941; do
+            echo "#### Seed $seed" | tee -a "$GITHUB_STEP_SUMMARY"
+            timeout 90s "$bin" '[seq_locks]' -w NoTests --order rand --rng-seed "$seed" -r compact \
+              2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
+          done
       - name: Test
         run: ctest --test-dir build -E tests_not_configured --output-on-failure
       - name: Check test discovery
