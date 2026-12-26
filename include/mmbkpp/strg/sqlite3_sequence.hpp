@@ -8,14 +8,25 @@
 #include <mego/hardware/disk/disk.h>
 #include <mego/predef/os/linux.h>
 
-#if MEGO_OS__LINUX__AVAILABLE
-#   include <unistd.h>
+#if defined(_WIN32)
+#   include <windows.h>
+#else
 #   include <fcntl.h>
+#   include <sys/file.h>
+#   include <unistd.h>
 #endif
 
 #include "sqlite3_hdl.hpp"
 
-#include <set>
+#include <algorithm>
+#include <charconv>
+#include <cstdint>
+#include <deque>
+#include <limits>
+#include <string>
+#include <string_view>
+#include <cerrno>
+#include <vector>
 #include <map>
 #include <mutex>
 #include <functional>
@@ -28,7 +39,6 @@
 #include <memepp/convert/common.hpp>
 #include <memepp/string_builder.hpp>
 #include <memepp/string_view.hpp>
-#include <memepp/split/self.hpp>
 #include <memepp/native.hpp>
 #include <mmutilspp/fs/program_path.hpp>
 #include <ghc/filesystem.hpp>
@@ -38,20 +48,15 @@ namespace outcome = OUTCOME_V2_NAMESPACE;
 namespace mmbkpp {
 namespace strg { 
 
-// The directory managed by this type (dir_path()) is dedicated to
-// sqlite3_sequence only. Valid entries follow the layout produced by
-// make_filename() / make_filepath(): every subdirectory is a zero-padded
-// 16-digit index id and every database file is
-// "<prefix>.<zero-padded 16-digit node id>.<suffix>".
-//
-// The scanning, cleanup, copy and move paths do not reverse-validate that
-// layout: they accept any file with the configured suffix whose name splits
-// on '.' into exactly three parts, take atoll() of the middle part as the
-// node id, and take atoll() of the directory name as the index id. Do not put
-// unrelated files or directories here: a file such as "report.2024.db" would
-// be treated as node 2024 and may be removed, moved or copied, and
-// try_clean_dir_to_limit() counts every regular file in this directory
-// toward max_kb.
+// Keep a dedicated directory. Scans accept only the exact index and node
+// names emitted by make_filepath(), including the configured prefix/suffix.
+// Any file matching that layout is managed by this sequence.
+// Independent sequences share live nodes. SQLite coordinates transactions.
+// Raw operations require exclusive use, including while waiting for the
+// caller's handles to close. Keep the persistent .seq-lock (and POSIX
+// .seq-gate) files in place. First use needs permission to create them.
+// After an interrupted transfer, replay from the same source and destination
+// if the destination is empty. Preserve ambiguous partial sets for recovery.
 struct sqlite3_sequence : public std::enable_shared_from_this<sqlite3_sequence>
 {
     using count_t = mmint_t;
@@ -124,21 +129,29 @@ struct sqlite3_sequence : public std::enable_shared_from_this<sqlite3_sequence>
     mgpp::err set_dir_path(const memepp::string& _path);
     mgpp::err set_dir_path(const memepp::string& _path, old_action_t _action);
 
+    // Success can include moves queued for the last handle close. If a
+    // delayed move fails, resolve the conflict and retry the same path.
+    // Other transfers report BUSY while a move is pending.
     mgpp::err set_dir_path_and_move(const memepp::string& _path);
     mgpp::err set_dir_path_and_nothing(const memepp::string& _path);
 
+    // Open nodes are copied on their last close. Each destination must be
+    // unused, including its WAL and SHM companions.
     mgpp::err copy_all_to_path(const memepp::string& _path);
 
     void set_file_prefix(const memepp::string& _prefix);
     void set_file_suffix(const memepp::string& _suffix);
     void set_table_name (const memepp::string& _name);
     void set_open_after_create_table_cb(const open_after_create_table_cb_t& _cb);
+    // A zero limit requests cleanup of all nonempty nodes. Negative limits
+    // cause try_clean_dir_to_limit() to fail without modifying any files.
     void set_max_kb(mmint_t _max_kb);
     void set_max_hdl_count(mmint_t _count);
     void set_log_cb(const log_cb_t& _cb);
 
     void set_should_checkpoint_truncate_on_close(bool _should) noexcept
     {
+        std::lock_guard<std::mutex> lock(mtx_);
         should_checkpoint_truncate_on_close_ = _should;
     }
 
@@ -222,72 +235,212 @@ private:
         sqlite3_hdl_sptr rw;
     };
 
+    enum class lock_mode { shared, exclusive };
+
+    // Both locks live outside SQLite's own lock ranges. Admission is held
+    // briefly during a normal open, and exclusively during a conversion.
+    // On Windows the two ranges are in the same file. flock is whole-file,
+    // so POSIX uses a second inode. Never unlink an in-use lock file.
+    struct node_lock
+    {
+        node_lock() = default;
+        node_lock(const node_lock&) = delete;
+        node_lock& operator=(const node_lock&) = delete;
+#ifdef _WIN32
+        HANDLE handle = INVALID_HANDLE_VALUE;
+        OVERLAPPED range{};
+        ~node_lock()
+        {
+            if (handle != INVALID_HANDLE_VALUE)
+                CloseHandle(handle);
+        }
+#else
+        int fd = -1;
+        ~node_lock() { if (fd >= 0) ::close(fd); }
+#endif
+        std::error_code acquire(ghc::filesystem::path path, lock_mode mode, bool admission = false)
+        {
+#ifdef _WIN32
+            path += MMN_TEXT(".seq-lock");
+            range.Offset = admission ? 1 : 0;
+            handle = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+            if (handle == INVALID_HANDLE_VALUE)
+                return {static_cast<int>(GetLastError()), std::system_category()};
+#else
+            path += admission ? ".seq-gate" : ".seq-lock";
+            fd = ::open(path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
+            if (fd < 0)
+                return {errno, std::generic_category()};
+#endif
+            return lock(mode);
+        }
+
+        std::error_code lock(lock_mode mode)
+        {
+#ifdef _WIN32
+            const DWORD flags = LOCKFILE_FAIL_IMMEDIATELY |
+                (mode == lock_mode::exclusive ? LOCKFILE_EXCLUSIVE_LOCK : 0);
+            if (LockFileEx(handle, flags, 0, 1, 0, &range))
+                return {};
+            auto error = GetLastError();
+            if (error != ERROR_LOCK_VIOLATION)
+                return {static_cast<int>(error), std::system_category()};
+            return std::make_error_code(std::errc::device_or_resource_busy);
+#else
+            int flags = mode == lock_mode::exclusive ? LOCK_EX : LOCK_SH;
+            while (::flock(fd, flags | LOCK_NB) != 0) {
+                if (errno == EINTR)
+                    continue;
+                if (errno != EWOULDBLOCK)
+                    return {errno, std::generic_category()};
+                return std::make_error_code(std::errc::device_or_resource_busy);
+            }
+            return {};
+#endif
+        }
+
+        std::error_code unlock()
+        {
+#ifdef _WIN32
+            if (!UnlockFileEx(handle, 0, 1, 0, &range))
+                return {static_cast<int>(GetLastError()), std::system_category()};
+#else
+            while (::flock(fd, LOCK_UN) != 0) {
+                if (errno != EINTR)
+                    return {errno, std::generic_category()};
+            }
+#endif
+            return {};
+        }
+    };
+
+    struct file_lease
+    {
+        node_lock data;
+        std::unique_ptr<node_lock> admission;
+
+        std::error_code acquire(const ghc::filesystem::path& path, lock_mode mode = lock_mode::exclusive)
+        {
+            node_lock entry;
+            auto ec = entry.acquire(path, lock_mode::shared, true);
+            if (ec)
+                return ec;
+            return data.acquire(path, mode);
+        }
+
+        // flock upgrades are not atomic, and LockFileEx requires a separate
+        // unlock. Keep new opens and file operations out until the original
+        // shared lock is restored, including on failed preflight.
+        std::error_code promote(const ghc::filesystem::path& path)
+        {
+            if (admission)
+                return std::make_error_code(std::errc::device_or_resource_busy);
+            auto entry = std::make_unique<node_lock>();
+            auto ec = entry->acquire(path, lock_mode::exclusive, true);
+            if (ec)
+                return ec;
+            ec = data.unlock();
+            if (ec)
+                return ec;
+            admission = std::move(entry);
+            ec = data.lock(lock_mode::exclusive);
+            if (ec)
+                restore_shared();
+            return ec;
+        }
+
+        void restore_shared() noexcept
+        {
+            // If the OS cannot restore the lock, keep admission closed for
+            // the remaining lifetime of the connection.
+            if (!data.lock(lock_mode::shared))
+                admission.reset();
+        }
+    };
+    using lease_ptr = std::shared_ptr<file_lease>;
+
+    // Own an exclusive source reservation through rollback or last close.
+    // An existing live lease must not be treated as permission for raw I/O.
+    struct exclusive_source
+    {
+        file_lease cold;
+        lease_ptr promoted;
+
+        std::error_code acquire(const ghc::filesystem::path& path, const lease_ptr& live)
+        {
+            if (!live)
+                return cold.acquire(path);
+            auto ec = live->promote(path);
+            if (!ec)
+                promoted = live;
+            return ec;
+        }
+
+        ~exclusive_source()
+        {
+            if (promoted && !promoted->data.unlock())
+                promoted->restore_shared();
+        }
+    };
+    using source_ptr = std::shared_ptr<exclusive_source>;
+
+    // The OS releases a lease on process exit, but a queued destination
+    // must still reject an accidental CREATE after restart.
+    struct transfer_target
+    {
+        file_lease lease;
+        ghc::filesystem::path path;
+        ghc::filesystem::path marker;
+        bool remove_marker = false;
+
+        std::error_code reserve(const ghc::filesystem::path& src,
+            const ghc::filesystem::path& dst, bool move, bool replace = false);
+        ~transfer_target()
+        {
+            if (remove_marker) {
+                std::error_code ignored;
+                ghc::filesystem::remove(marker, ignored);
+            }
+        }
+    };
+    using target_ptr = std::shared_ptr<transfer_target>;
+
+    inline static constexpr const char* recovery_suffixes[] = {
+        ".seq-pending", "-wal.removing", ".bak", "-wal.bak", "-shm.bak"
+    };
+    static std::error_code check_interrupted(const ghc::filesystem::path& path);
+    static void copy_locked(const ghc::filesystem::path&, const ghc::filesystem::path&, std::error_code&);
+    static void rename_locked(const ghc::filesystem::path&, const ghc::filesystem::path&,
+        overwrite_policy_t, std::error_code&);
+    static bool remove_locked(const ghc::filesystem::path&, std::error_code&);
+
     struct __node_close_state
     {
         mutable std::mutex mtx_;
         int live_hdl_count_ = 0;
         dbfile_status_t pending_status_ = dbfile_status_t::ok;
         memepp::string pending_filepath_;
-        bool removal_claimed_ = false;
-
-        // Ensures that only one thread performs the physical file removal for
-        // this node (cleanup, try_remove and handle-close paths can race).
-        bool claim_removal()
+        target_ptr move_to_;
+        std::vector<target_ptr> copies_;
+        source_ptr pending_source_;
+        bool running_ = false;
+        bool has_live_handles() const
         {
-            std::lock_guard<std::mutex> locker(mtx_);
-            if (removal_claimed_)
-                return false;
-            removal_claimed_ = true;
-            return true;
-        }
-
-        void release_removal_claim()
-        {
-            std::lock_guard<std::mutex> locker(mtx_);
-            removal_claimed_ = false;
-        }
-
-        // True while at least one handle object has not finished its close
-        // callback yet (including a handle whose destructor is still inside
-        // sqlite3_close()). Such a file must not be removed yet.
-        bool has_live_hdls() const
-        {
-            std::lock_guard<std::mutex> locker(mtx_);
-            return live_hdl_count_ > 0;
+            std::lock_guard<std::mutex> lock(mtx_);
+            return live_hdl_count_ != 0;
         }
     };
 
+    struct __node_info;
+    struct __index_info;
     struct __hdl_onclose_data
     {
-        __hdl_onclose_data()
-            : index_id_(-1)
-            , node_id_(-1)
-            , is_readonly_(false)
-            , dbfile_status_(dbfile_status_t::ok)
-        {}
-
-        index_id_t index_id_;
-        node_id_t  node_id_;
-        bool is_readonly_;
         std::weak_ptr<sqlite3_sequence> seq_;
-        // The concrete node instance this handle was opened for; keeps the
-        // close callback bound to that instance instead of looking it up by ids.
-        std::weak_ptr<void> node_info_;
-        // Shared pending-operation state for all handles of this node; survives
-        // destruction of the sequence so the close callback can still tell
-        // whether the file has to be removed and whether this is the last close.
+        std::weak_ptr<__node_info> node_info_;
+        lease_ptr lease_;
+        // The last handle must finish pending work even after cache detachment.
         std::shared_ptr<__node_close_state> close_state_;
-        
-        // mutex to protect concurrent access
-        mutable std::mutex mtx_;
-        // persistent state for file operations when seq_ is expired
-        dbfile_status_t dbfile_status_;
-        memepp::string old_filepath_;
-        memepp::string new_filepath_;
-        // Deferred copies requested while the handle was open. Kept here as
-        // well so they can still run if the sequence is gone before the handle
-        // is closed. Each entry is (source, destination).
-        std::vector<std::pair<memepp::string, memepp::string>> copy_to_list_;
     };
 
     struct __node_info 
@@ -357,11 +510,26 @@ private:
             return hdls;
         }
 
-        mgpp::err try_remove();
-        mgpp::err try_move_to(const memepp::string& _filepath);
-        mgpp::err try_copy_to(const memepp::string& _filepath);
-        
+        // Run close callbacks outside the mutex. Outstanding native SQLite
+        // statements can keep a connection alive beyond the wrapper.
+        bool close_cached_handles()
+        {
+            {
+                std::unique_lock<std::mutex> lock(mtx_);
+                auto handles = release_hdl__st();
+                lock.unlock();
+            }
+            return !close_state_->has_live_handles();
+        }
 
+        // A weak pointer expires before sqlite3_close returns. Include handles
+        // still in that window when deciding whether a file can be touched.
+        bool needs_defer__st() const
+        {
+            std::lock_guard<std::mutex> lock(close_state_->mtx_);
+            return has_hdl_ref__st() || close_state_->live_hdl_count_ >
+                static_cast<int>(!!s_ro_hdl_) + static_cast<int>(!!s_rw_hdl_);
+        }
         inline void set_hdl__st(bool _readonly, const sqlite3_hdl_sptr& _hdl)
         {
             if (_readonly) {
@@ -386,14 +554,15 @@ private:
         sqlite3_hdl_sptr s_ro_hdl_;
         std::weak_ptr<sqlite3_hdl> w_rw_hdl_;
         std::weak_ptr<sqlite3_hdl> w_ro_hdl_;
+        std::weak_ptr<sqlite3_hdl> failed_init_;
+        std::weak_ptr<file_lease> lease_;
+        std::weak_ptr<__index_info> index_;
         
         memepp::string dir_path_;
         memepp::string file_prefix_;
         memepp::string file_suffix_;
         
-        std::vector<std::tuple<mgu_timestamp_t, memepp::string>> copy_to_list_;
         std::shared_ptr<__node_close_state> close_state_;
-        bool removing_ = false;
     };
     using __node_info_sptr = std::shared_ptr<__node_info>;
 
@@ -404,11 +573,60 @@ private:
     };
     using __index_info_sptr = std::shared_ptr<__index_info>;
 
-    // Mark the node for deferred removal, register the pending state in the
-    // close data of every live handle and release the internal handle
-    // references. Caller must hold _node_info->mtx_ and keep the returned
-    // tuple alive until after that mutex is unlocked.
-    __hdl_tuple defer_remove_file(const __node_info_sptr& _node_info);
+    // A bulk operation must see a stable directory and handle registry.
+    // Never block reentrant calls from the user-supplied open or log callbacks.
+    int active_opens_ = 0;
+    bool bulk_active_ = false;
+    struct operation_guard
+    {
+        sqlite3_sequence& seq;
+        bool bulk;
+        bool acquired = false;
+
+        operation_guard(sqlite3_sequence& s, bool exclusive) : seq(s), bulk(exclusive)
+        {
+            std::lock_guard<std::mutex> lock(seq.mtx_);
+            if (seq.bulk_active_ || (bulk && seq.active_opens_))
+                return;
+            if (bulk)
+                seq.bulk_active_ = true;
+            else
+                ++seq.active_opens_;
+            acquired = true;
+        }
+        ~operation_guard()
+        {
+            if (!acquired)
+                return;
+            std::lock_guard<std::mutex> lock(seq.mtx_);
+            if (bulk)
+                seq.bulk_active_ = false;
+            else
+                --seq.active_opens_;
+        }
+        operation_guard(const operation_guard&) = delete;
+        operation_guard& operator=(const operation_guard&) = delete;
+    };
+
+    struct node_file
+    {
+        index_id_t index;
+        node_id_t node;
+        ghc::filesystem::path path;
+        std::uintmax_t bytes = 0;
+    };
+
+    static bool parse_id(const std::string& name, mmint_t& id);
+    std::error_code scan_files(std::vector<node_file>& files, bool wal = false) const;
+    static std::error_code check_source(const ghc::filesystem::path& src);
+    static std::error_code check_destination(const ghc::filesystem::path& dst);
+    __node_info_sptr find_node(index_id_t index, node_id_t node) const;
+    static void forget_node(const __node_info_sptr& node);
+    outcome::checked<count_t, mgpp::err> remove_nodes(const std::vector<node_file>& files);
+    mgpp::err transfer_files(const memepp::string& path, bool move);
+    mgpp::err check_pending_moves(bool retry);
+    static std::error_code finish_pending(sqlite3_sequence* seq,
+        const __node_info_sptr& node, const std::shared_ptr<__node_close_state>& state);
 
     // Create or check the directories of _path. Avoids
     // mgfs__check_and_create_dirs_if_needed(), which on Windows calls
@@ -434,127 +652,225 @@ private:
     std::shared_ptr<log_cb_t> log_cb_;
 
     std::map<index_id_t, __index_info_sptr> index_infos_;
-    std::vector<__node_info_sptr> old_nodes_;
+    // Accessed only by operations holding an exclusive operation_guard.
+    std::vector<std::weak_ptr<__node_info>> pending_moves_;
     
     std::deque<std::tuple<index_id_t, node_id_t>> opened_id_tuples_;
 };
 
-inline mgpp::err sqlite3_sequence::__node_info::try_remove()
+inline bool sqlite3_sequence::parse_id(const std::string& name, mmint_t& id)
 {
-    std::unique_lock<std::mutex> locker{ mtx_ };
-    if (has_hdl_ref__st())
-        return mgpp::err{ MGEC__BUSY };
-    if (close_state_ && close_state_->has_live_hdls())
-        return mgpp::err{ MGEC__BUSY };
-
-    memepp::string src_path;
-    do {
-        sqlite3_hdl_sptr ro_hdl;
-        sqlite3_hdl_sptr rw_hdl;
-        ro_hdl.swap(s_ro_hdl_);
-        rw_hdl.swap(s_rw_hdl_);
-        src_path = filepath__st();
-        locker.unlock();
-    } while (0);
-    
-    auto native_src_path = mm_to<memepp::native_string>(src_path);
-    std::error_code ecode;
-    if (close_state_ && !close_state_->claim_removal())
-        return mgpp::err{ MGEC__OK };
-
-    if (ghc::filesystem::exists(native_src_path, ecode) && !ecode)
-    {
-        // log(level_t::trace, mm_view(
-        //     fmt::format("try_remove; remove file operations: file_path='{}'", src_path)));
-        remove_sqlite_file(native_src_path, ecode);
-    }
-    if (ecode && close_state_)
-        close_state_->release_removal_claim();
-    
-    return mgpp::into_err(ecode);
+    if (name.size() < 16 || name.size() > 20)
+        return false;
+    // The existing 0>16 format pads *before* a possible minus sign.
+    auto first = name.find_first_not_of('0');
+    const auto* begin = name.data() + (first == std::string::npos ? 0 : first);
+    const auto* end = name.data() + name.size();
+    auto result = std::from_chars(begin, end, id);
+    return result.ec == std::errc{} && result.ptr == end && name == fmt::format("{:0>16}", id);
 }
 
-inline mgpp::err sqlite3_sequence::__node_info::try_move_to(const memepp::string& _filepath)
+inline std::error_code sqlite3_sequence::scan_files(std::vector<node_file>& files, bool wal) const
 {
-    memepp::string src_path;
-    do {
-        sqlite3_hdl_sptr ro_hdl;
-        sqlite3_hdl_sptr rw_hdl;
-        std::unique_lock<std::mutex> locker(mtx_);
-        if (has_hdl_ref__st())
-            return mgpp::err{ MGEC__BUSY };
-        ro_hdl.swap(s_ro_hdl_);
-        rw_hdl.swap(s_rw_hdl_);
-        src_path = filepath__st();
-        locker.unlock();
-    } while (0);
+    namespace fs = ghc::filesystem;
+    std::unique_lock<std::mutex> lock(mtx_);
+    auto root = mm_to<memepp::native_string>(dir_path_);
+    auto prefix = fmt::format("{}.", file_prefix_);
+    auto suffix = fmt::format(".{}{}", file_suffix_, wal ? "-wal" : "");
+    lock.unlock();
 
-    auto native_src_path = mm_to<memepp::native_string>(src_path);
-    std::error_code ecode;
-    if (ghc::filesystem::exists(native_src_path) && !ecode)
-    {
-        rename_sqlite_file(native_src_path, mm_to<memepp::native_string>(_filepath), ecode);
+    std::error_code ec;
+    fs::directory_iterator dir(root, ec), end;
+    for (; !ec && dir != end; dir.increment(ec)) {
+        index_id_t index;
+        if (!parse_id(dir->path().filename().string(), index))
+            continue;
+        auto status = dir->symlink_status(ec);
+        if (ec)
+            return ec;
+        if (!fs::is_directory(status))
+            continue;
+
+        fs::directory_iterator entry(dir->path(), ec);
+        for (; !ec && entry != end; entry.increment(ec)) {
+            auto name = entry->path().filename().string();
+            if (name.compare(0, prefix.size(), prefix))
+                continue;
+            auto dot = name.find('.', prefix.size());
+            if (dot == std::string::npos || name.compare(dot, suffix.size(), suffix))
+                continue;
+            node_id_t node;
+            if (!parse_id(name.substr(prefix.size(), dot - prefix.size()), node))
+                continue;
+            auto tail = std::string_view(name).substr(dot + suffix.size());
+            if (!tail.empty()) {
+                // The main file may not have arrived yet. Never export a
+                // partially migrated directory as an apparently empty one.
+                if (!wal) {
+                    for (auto ending : recovery_suffixes)
+                        if (tail == ending)
+                            return std::make_error_code(std::errc::device_or_resource_busy);
+                }
+                continue;
+            }
+            auto st = entry->symlink_status(ec);
+            if (ec)
+                return ec;
+            if (fs::is_regular_file(st))
+                files.push_back({index, node, entry->path()});
+        }
+        if (ec)
+            return ec;
     }
-    return mgpp::into_err(ecode);
+    return ec;
 }
 
-inline mgpp::err sqlite3_sequence::__node_info::try_copy_to(const memepp::string& _filepath)
+inline sqlite3_sequence::__node_info_sptr
+sqlite3_sequence::find_node(index_id_t index, node_id_t node) const
 {
-    memepp::string src_path;
-    do {
-        sqlite3_hdl_sptr ro_hdl;
-        sqlite3_hdl_sptr rw_hdl;
-        std::lock_guard<std::mutex> locker(mtx_);
-        if (has_hdl_ref__st())
-            return mgpp::err{ MGEC__BUSY };
-        ro_hdl.swap(s_ro_hdl_);
-        rw_hdl.swap(s_rw_hdl_);
-        src_path = filepath__st();
-    } while (0);
-
-    std::error_code ecode;
-    copy_sqlite_file(mm_to<memepp::native_string>(src_path), mm_to<memepp::native_string>(_filepath), ecode);
-    if (ecode)
-        return mgpp::into_err(ecode);
-
-    return mgpp::err{ MGEC__OK };
+    std::unique_lock<std::mutex> lock(mtx_);
+    auto it = index_infos_.find(index);
+    if (it == index_infos_.end())
+        return {};
+    auto info = it->second;
+    lock.unlock();
+    std::lock_guard<std::mutex> index_lock(info->mtx_);
+    auto n = info->nodes_.find(node);
+    return n == info->nodes_.end() ? nullptr : n->second;
 }
 
-inline sqlite3_sequence::__hdl_tuple
-    sqlite3_sequence::defer_remove_file(const __node_info_sptr& _node_info)
+inline void sqlite3_sequence::forget_node(const __node_info_sptr& node)
 {
-    auto fpath = _node_info->filepath__st();
-    _node_info->dbfile_status_ = dbfile_status_t::wait_for_remove;
-    _node_info->hdl_status_ = hdl_status_t::unavailabled;
+    // A close callback can run after a root switch or without a shared
+    // sequence owner. Erase only from this node's own index generation.
+    auto info = node->index_.lock();
+    if (!info)
+        return;
+    std::lock_guard<std::mutex> index_lock(info->mtx_);
+    auto n = info->nodes_.find(node->node_id_);
+    if (n != info->nodes_.end() && n->second == node)
+        info->nodes_.erase(n);
+}
 
-    auto state = _node_info->close_state_;
-    if (state) {
-        std::lock_guard<std::mutex> locker(state->mtx_);
-        state->pending_status_ = dbfile_status_t::wait_for_remove;
-        state->pending_filepath_ = fpath;
+inline std::error_code sqlite3_sequence::check_interrupted(const ghc::filesystem::path& path)
+{
+    namespace fs = ghc::filesystem;
+    std::error_code ec;
+    const bool main_exists = fs::exists(path, ec);
+    if (ec)
+        return ec;
+    if (!main_exists) {
+        ec = check_destination(path);
+        if (ec == std::errc::file_exists) {
+            // A concurrent SQLITE_OPEN_CREATE may have won since exists().
+            // Only join a regular main file. An orphan WAL or journal alone
+            // still blocks creation, as do all recovery markers below.
+            std::error_code status_ec;
+            auto current = fs::symlink_status(path, status_ec);
+            if (status_ec || !fs::is_regular_file(current))
+                return ec;
+        }
+        else if (ec)
+            return ec;
     }
+    for (auto suffix : recovery_suffixes) {
+        auto part = path;
+        part += fs::path(suffix);
+        auto st = fs::symlink_status(part, ec);
+        if (ec == std::errc::no_such_file_or_directory)
+            continue;
+        if (ec)
+            return ec;
+        if (fs::exists(st))
+            return std::make_error_code(std::errc::file_exists);
+    }
+    return {};
+}
 
-    auto register_close_data = [&](const sqlite3_hdl_sptr& _hdl)
-    {
-        if (!_hdl)
-            return;
-        auto userdata = _hdl->userdata();
-        if (!userdata)
-            return;
-        auto data = std::static_pointer_cast<__hdl_onclose_data>(userdata);
-        std::lock_guard<std::mutex> locker(data->mtx_);
-        data->dbfile_status_ = dbfile_status_t::wait_for_remove;
-        data->old_filepath_ = fpath;
-    };
+inline std::error_code sqlite3_sequence::transfer_target::reserve(
+    const ghc::filesystem::path& src, const ghc::filesystem::path& dst, bool move, bool replace)
+{
+    namespace fs = ghc::filesystem;
+    auto ec = lease.acquire(dst);
+    if (ec)
+        return ec;
+    ec = replace ? check_interrupted(dst) : check_destination(dst);
+    if (ec)
+        return ec;
+    path = dst;
+    marker = dst;
+    marker += MMN_TEXT(".seq-pending");
+    auto absolute = fs::absolute(src, ec);
+    if (ec)
+        return ec;
+    auto identity = std::string(replace ? "replace\n" : move ? "move\n" : "copy\n") +
+        absolute.lexically_normal().string();
+    auto st = fs::symlink_status(marker, ec);
+    if (ec && ec != std::errc::no_such_file_or_directory)
+        return ec;
+    if (fs::exists(st)) {
+        // Only retry an empty destination from exactly the original source.
+        // Never follow a path read from disk or guess which database won.
+        if (!fs::is_regular_file(st) || fs::file_size(marker, ec) != identity.size())
+            return std::make_error_code(std::errc::file_exists);
+        fs::ifstream input(marker, std::ios::binary);
+        std::string saved(identity.size(), '\0');
+        if (!input.read(saved.data(), saved.size()) || saved != identity)
+            return std::make_error_code(std::errc::file_exists);
+    }
+    else {
+        fs::ofstream output(marker, std::ios::binary);
+        output.write(identity.data(), identity.size());
+        output.close();
+        if (!output)
+            return std::make_error_code(std::errc::io_error);
+        remove_marker = true;
+    }
+    return {};
+}
 
-    register_close_data(_node_info->s_ro_hdl_);
-    register_close_data(_node_info->s_rw_hdl_);
-    if (!_node_info->s_ro_hdl_)
-        register_close_data(_node_info->w_ro_hdl_.lock());
-    if (!_node_info->s_rw_hdl_)
-        register_close_data(_node_info->w_rw_hdl_.lock());
+inline std::error_code sqlite3_sequence::check_source(const ghc::filesystem::path& src)
+{
+    namespace fs = ghc::filesystem;
+    // Only SQLite can decide whether a rollback journal must be replayed.
+    // Require recovery by opening the original before any raw transfer.
+    std::error_code journal_ec;
+    if (fs::exists(src.native() + MMN_TEXT("-journal"), journal_ec))
+        return std::make_error_code(std::errc::device_or_resource_busy);
+    if (journal_ec)
+        return journal_ec;
+    for (auto suffix : {MMN_TEXT(""), MMN_TEXT("-wal"), MMN_TEXT("-shm")}) {
+        auto path = src;
+        path += suffix;
+        std::error_code ec;
+        auto status = fs::symlink_status(path, ec);
+        if (ec == std::errc::no_such_file_or_directory || (!ec && !fs::exists(status)))
+            continue;
+        if (ec)
+            return ec;
+        if (!fs::is_regular_file(status))
+            return std::make_error_code(std::errc::invalid_argument);
+    }
+    return {};
+}
 
-    return _node_info->release_hdl__st();
+inline std::error_code sqlite3_sequence::check_destination(const ghc::filesystem::path& dst)
+{
+    for (auto suffix : {MMN_TEXT(""), MMN_TEXT("-wal"), MMN_TEXT("-shm"),
+            MMN_TEXT("-journal"), MMN_TEXT("-wal.removing"), MMN_TEXT(".bak"),
+            MMN_TEXT("-wal.bak"), MMN_TEXT("-shm.bak")}) {
+        auto path = dst;
+        path += suffix;
+        std::error_code ec;
+        auto status = ghc::filesystem::symlink_status(path, ec);
+        if (ec == std::errc::no_such_file_or_directory)
+            continue;
+        if (ghc::filesystem::exists(status))
+            return std::make_error_code(std::errc::file_exists);
+        if (ec)
+            return ec;
+    }
+    return {};
 }
 
 inline mgec_t sqlite3_sequence::check_and_create_dirs(
@@ -664,286 +980,224 @@ inline mgpp::err sqlite3_sequence::set_dir_path(const memepp::string& _path, old
 
 inline mgpp::err sqlite3_sequence::set_dir_path_and_move(const memepp::string& _path)
 {
-    auto dst_dirpath = ghc::filesystem::path{ mm_to<memepp::native_string>(_path) };
-    auto src_dirpath = mm_to<memepp::native_string>(dir_path());
-    if (src_dirpath == dst_dirpath)
-        return mgpp::err::make_ok();
+    return transfer_files(_path, true);
+}
 
-    std::error_code ecode;
-    if (ghc::filesystem::is_regular_file(dst_dirpath, ecode))
-        return mgpp::err{ MGEC__ERR, "path is a file" };
-    if (ecode && ecode != std::make_error_condition(std::errc::no_such_file_or_directory))
-        return mgpp::into_err(ecode);
-
-    auto ec = check_and_create_dirs(_path.data(), _path.size(), true);
-    if (ec) {
-        return mgpp::err{ ec, "create dirs failed" };
+inline mgpp::err sqlite3_sequence::check_pending_moves(bool retry)
+{
+    for (auto it = pending_moves_.begin(); it != pending_moves_.end();) {
+        auto node = it->lock();
+        if (node) {
+            auto state = node->close_state_;
+            std::unique_lock<std::mutex> lock(state->mtx_);
+            if (state->pending_status_ == dbfile_status_t::wait_for_move) {
+                if (!retry || state->live_hdl_count_ || state->running_)
+                    return mgpp::err{ MGEC__BUSY, "migration is pending" };
+                lock.unlock();
+                auto ec = finish_pending(this, node, state);
+                if (ec)
+                    return mgpp::into_err(ec);
+            }
+        }
+        it = pending_moves_.erase(it);
     }
+    return mgpp::err::make_ok();
+}
 
-    if (!ghc::filesystem::is_directory(src_dirpath, ecode))
-    {
-        std::unique_lock<std::mutex> locker(mtx_);
-        dir_path_ = _path;
-        return mgpp::err::make_ok();
+inline mgpp::err sqlite3_sequence::transfer_files(const memepp::string& path, bool move)
+{
+    namespace fs = ghc::filesystem;
+    operation_guard guard(*this, true);
+    if (!guard.acquired)
+        return mgpp::err{ MGEC__BUSY, "sequence is busy" };
+
+    fs::path src_root(mm_to<memepp::native_string>(dir_path()));
+    fs::path dst_root(mm_to<memepp::native_string>(path));
+    auto pending = check_pending_moves(move && src_root == dst_root);
+    if (pending || src_root == dst_root)
+        return pending;
+
+    std::error_code ec;
+    const bool exists = fs::exists(src_root, ec);
+    if (ec)
+        return mgpp::into_err(ec);
+    std::vector<node_file> files;
+    if (exists) {
+        ec = scan_files(files);
+        if (ec)
+            return mgpp::into_err(ec);
     }
-    if (ecode)
-        return mgpp::into_err(ecode);
+    fs::create_directories(dst_root, ec);
+    if (ec)
+        return mgpp::into_err(ec);
 
-    struct move_item_t
+    struct transfer
     {
-        ghc::filesystem::path src;
-        ghc::filesystem::path dst;
-        __index_info_sptr index_info;
-        __node_info_sptr  node_info;
-        bool deferred = false;   // node still has an external handle
+        fs::path src;
+        fs::path dst;
+        __node_info_sptr node;
+        // Keep externally owned handles alive through preflight and commit.
+        __hdl_tuple pins;
+        lease_ptr live;
+        source_ptr source;
+        target_ptr target;
     };
-    std::vector<move_item_t> plan;
+    std::vector<transfer> plan;
+    plan.reserve(files.size());
+    for (const auto& f : files) {
+        auto dir = dst_root / f.path.parent_path().filename();
+        fs::create_directories(dir, ec);
+        if (ec)
+            return mgpp::into_err(ec);
+        auto dst = dir / f.path.filename();
+        ec = check_destination(dst);
+        if (ec)
+            return mgpp::into_err(ec);
 
-    auto dir_iter = ghc::filesystem::directory_iterator(src_dirpath, ecode);
-    auto dir_end  = ghc::filesystem::directory_iterator();
-    if (ecode)
-        return mgpp::into_err(ecode);
-
-    for (; dir_iter != dir_end; ++dir_iter)
-    {
-        if (!ghc::filesystem::is_directory(dir_iter->status(ecode)))
+        plan.push_back({f.path, dst, find_node(f.index, f.node), {}, {}, {}, {}});
+        auto& item = plan.back();
+        if (!item.node)
             continue;
-        if (ecode) {
-            continue;
+        auto& n = *item.node;
+        std::lock_guard<std::mutex> lock(n.mtx_);
+        item.live = n.lease_.lock();
+        if (!n.failed_init_.expired() || n.dbfile_status_ != dbfile_status_t::ok ||
+            n.hdl_status_ == hdl_status_t::opening ||
+            (move && n.hdl_status_ == hdl_status_t::busy))
+            return mgpp::err{ MGEC__BUSY, "node is busy" };
+        if (n.needs_defer__st()) {
+            item.pins.ro = n.w_ro_hdl_.lock();
+            item.pins.rw = n.w_rw_hdl_.lock();
+            if (!item.pins.ro && !item.pins.rw)
+                return mgpp::err{ MGEC__BUSY, "node is closing" };
+            if (!move) {
+                auto state = n.close_state_;
+                std::lock_guard<std::mutex> state_lock(state->mtx_);
+                item.source = state->pending_source_;
+                for (const auto& copy : state->copies_)
+                    if (copy->path == dst)
+                        item.target = copy;
+            }
         }
+        else if (n.hdl_status_ == hdl_status_t::busy) {
+            return mgpp::err{ MGEC__BUSY, "node is busy" };
+        }
+    }
 
-        auto index_name = dir_iter->path().filename().string();
-        auto index_iter = ghc::filesystem::directory_iterator(dir_iter->path(), ecode);
-        auto index_end  = ghc::filesystem::directory_iterator();
-        auto index_id   = static_cast<index_id_t>(atoll(index_name.data()));
-        if (ecode)
+    for (auto& item : plan) {
+        if (!item.source) {
+            item.source = std::make_shared<exclusive_source>();
+            ec = item.source->acquire(item.src, item.live);
+            if (ec)
+                return mgpp::into_err(ec);
+        }
+        ec = check_interrupted(item.src);
+        if (ec)
+            return mgpp::into_err(ec);
+        if (!item.target) {
+            item.target = std::make_shared<transfer_target>();
+            ec = item.target->reserve(item.src, item.dst, move);
+            if (ec)
+                return mgpp::into_err(ec);
+        }
+    }
+
+    // Only pending nodes must stay visible under the new root. Cached empty
+    // indexes would otherwise suppress directory creation on the next open.
+    std::map<index_id_t, __index_info_sptr> next_indexes;
+    if (move) {
+        for (auto& item : plan) {
+            if (!item.pins.ro && !item.pins.rw)
+                continue;
+            auto& index = next_indexes[item.node->index_id_];
+            if (!index)
+                index = std::make_shared<__index_info>();
+            index->nodes_.emplace(item.node->node_id_, item.node);
+        }
+        pending_moves_.reserve(plan.size());
+    }
+
+    // Evict cached handles before the first raw file operation. If SQLite
+    // still owns a native statement, even an expired weak handle is busy.
+    for (auto& item : plan) {
+        if (item.pins.ro || item.pins.rw || !item.node)
             continue;
+        if (!item.node->close_cached_handles())
+            return mgpp::err{ MGEC__BUSY, "native statement is still active" };
+    }
 
-        auto dst_index_path = fmt::format("{}/{}", _path, index_name);
-        ec = check_and_create_dirs(dst_index_path.data(), dst_index_path.size(), true);
+    // Finish synchronous transfers first. A failure must not queue a later
+    // move or publish the new root. Roll back completed moves in reverse.
+    std::vector<transfer*> moved;
+    moved.reserve(plan.size());
+    for (auto& item : plan) {
+        if (item.pins.ro || item.pins.rw)
+            continue;
+        if (move)
+            rename_locked(item.src, item.dst, overwrite_policy_t::reject_existing, ec);
+        else
+            copy_locked(item.src, item.dst, ec);
         if (ec) {
-            return mgpp::err{ ec, "create dirs failed" };
+            for (auto it = moved.rbegin(); it != moved.rend(); ++it) {
+                std::error_code rollback;
+                rename_locked((*it)->dst, (*it)->src, overwrite_policy_t::reject_existing, rollback);
+                if (rollback)
+                    log(level_t::error, mm_view(fmt::format("rollback failed for '{}': {}",
+                        (*it)->dst.string(), rollback.message())));
+            }
+            return mgpp::into_err(ec);
         }
-
-        __index_info_sptr index_info;
-        {
-            std::unique_lock<std::mutex> locker(mtx_);
-            auto iit = index_infos_.find(index_id);
-            if (iit != index_infos_.end())
-                index_info = iit->second;
-        }
-
-        auto add_item = [&](const ghc::filesystem::path& _src,
-                            const std::string& _dst_name,
-                            const __index_info_sptr& _index_info,
-                            const __node_info_sptr& _node_info,
-                            bool _deferred) -> mgpp::err
-        {
-            ghc::filesystem::path dst = fmt::format("{}/{}", dst_index_path, _dst_name);
-            ghc::filesystem::path dst_wal = dst;
-            ghc::filesystem::path dst_shm = dst;
-            dst_wal += MMN_TEXT("-wal");
-            dst_shm += MMN_TEXT("-shm");
-
-            const ghc::filesystem::path* dst_paths[3] = { &dst, &dst_wal, &dst_shm };
-            for (auto* p : dst_paths)
-            {
-                std::error_code exists_ec;
-                bool exists = ghc::filesystem::exists(*p, exists_ec);
-                if (exists_ec)
-                    return mgpp::into_err(exists_ec);
-                if (exists)
-                    return mgpp::err{ MGEC__EXIST, "destination file exists" };
-            }
-
-            move_item_t item;
-            item.src = _src;
-            item.dst = std::move(dst);
-            item.index_info = _index_info;
-            item.node_info = _node_info;
-            item.deferred = _deferred;
-            plan.push_back(std::move(item));
-            return mgpp::err::make_ok();
-        };
-
-        if (!index_info) {
-            auto file_suffix = mm_into<memepp::native_string>(memepp::string{ "." + file_suffix_ });
-
-            for (; index_iter != index_end; ++index_iter)
-            {
-                if (index_iter->path().extension().native() != file_suffix)
-                    continue;
-
-                if (!ghc::filesystem::exists(index_iter->path()))
-                    continue;
-
-                auto err = add_item(index_iter->path(),
-                    index_iter->path().filename().string(), nullptr, nullptr, false);
-                if (err)
-                    return err;
-            }
-            continue;
-        }
-
-        for (; index_iter != index_end; ++index_iter)
-        {
-            if (!ghc::filesystem::is_regular_file(index_iter->status(ecode)))
-                continue;
-
-            if (ecode) {
-                continue;
-            }
-
-            auto node_name = index_iter->path().filename().string();
-
-            std::vector<memepp::string_view> node_name_parts;
-            memepp::split(memepp::view(node_name), ".",
-                memepp::split_behavior_t::skip_empty_parts, std::back_inserter(node_name_parts));
-
-            if (node_name_parts.size() != 3)
-                continue;
-
-            auto node_id = static_cast<node_id_t>(atoll(node_name_parts[1].to_string().data()));
-
-            __node_info_sptr node_info;
-            std::unique_lock<std::mutex> index_locker(index_info->mtx_);
-            auto nit = index_info->nodes_.find(node_id);
-            if (nit != index_info->nodes_.end())
-                node_info = nit->second;
-            index_locker.unlock();
-            
-            if (!node_info) {
-                auto err = add_item(index_iter->path(), node_name, nullptr, nullptr, false);
-                if (err)
-                    return err;
-                continue;
-            }
-
-            std::unique_lock<std::mutex> node_locker(node_info->mtx_);
-            auto node_filepath = node_info->filepath__st();
-            if (index_iter->path() != ghc::filesystem::path{ mm_into<memepp::native_string>(node_filepath) })
-            {
-                node_locker.unlock();
-                continue;
-            }
-            bool deferred = node_info->has_hdl_ref__st();
-            node_locker.unlock();
-
-            auto err = add_item(index_iter->path(), node_name, index_info, node_info, deferred);
-            if (err)
-                return err;
-        }
+        if (move)
+            moved.push_back(&item);
+        else
+            item.target->remove_marker = true;
     }
 
-    // ---- Phase 2: move files; on failure move back what was moved ----
-    std::vector<size_t> moved;
-    for (size_t i = 0; i < plan.size(); ++i)
-    {
-        if (plan[i].deferred)
-            continue;
-
-        auto& item = plan[i];
-        if (item.node_info)
-        {
-            // Release the cached handle so the file can be renamed on Windows.
-            std::unique_lock<std::mutex> node_locker(item.node_info->mtx_);
-            sqlite3_hdl_sptr ro_hdl;
-            sqlite3_hdl_sptr rw_hdl;
-            ro_hdl.swap(item.node_info->s_ro_hdl_);
-            rw_hdl.swap(item.node_info->s_rw_hdl_);
-            node_locker.unlock();
-        }
-
-        std::error_code move_ec;
-        rename_sqlite_file(item.src, item.dst, move_ec);
-        if (move_ec)
-        {
-            for (auto it = moved.rbegin(); it != moved.rend(); ++it)
-            {
-                auto& done_item = plan[*it];
-                std::error_code rollback_ec;
-                rename_sqlite_file(done_item.dst, done_item.src, rollback_ec);
-                if (rollback_ec)
-                {
-                    log(level_t::error, mm_view(fmt::format(
-                        "set_dir_path_and_move; rollback failed; file='{}', error='{}'",
-                        done_item.dst.string(), rollback_ec.message())));
-                }
-            }
-            return mgpp::into_err(move_ec);
-        }
-        moved.push_back(i);
+    if (move) {
+        for (auto* item : moved)
+            item->target->remove_marker = true;
+        std::lock_guard<std::mutex> lock(mtx_);
+        dir_path_ = path;
+        index_infos_.swap(next_indexes);
+        opened_id_tuples_.clear();
     }
-
-    // ---- Phase 3: commit - every synchronous move succeeded ----
-    {
-        std::unique_lock<std::mutex> locker(mtx_);
-        dir_path_ = _path;
-    }
-
-    for (auto& item : plan)
-    {
-        if (!item.node_info)
+    for (auto& item : plan) {
+        auto& node = item.node;
+        if (!item.pins.ro && !item.pins.rw)
             continue;
-
-        auto node_info = item.node_info;
-        auto index_info = item.index_info;
-        auto node_id = node_info->node_id__st();
-
-        if (!item.deferred)
-        {
-            // File is under the new directory; drop the stale entry so the
-            // next access recreates it against the new dir_path_.
-            std::unique_lock<std::mutex> index_locker(index_info->mtx_);
-            auto nit = index_info->nodes_.find(node_id);
-            if (nit != index_info->nodes_.end() && nit->second == node_info)
-                index_info->nodes_.erase(nit);
-            continue;
+        std::lock_guard<std::mutex> lock(node->mtx_);
+        auto state = node->close_state_;
+        std::lock_guard<std::mutex> state_lock(state->mtx_);
+        state->pending_filepath_ = node->filepath__st();
+        state->pending_source_ = item.source;
+        auto& target = item.target;
+        if (move) {
+            node->index_ = index_infos_.at(node->index_id_);
+            node->dbfile_status_ = state->pending_status_ = dbfile_status_t::wait_for_move;
+            state->move_to_ = target;
+            target->remove_marker = false;
+            pending_moves_.push_back(node);
         }
-
-        // Node holds an external handle: the file travels on handle close
-        // (on_close_hdl). Record the pending move there.
-        std::unique_lock<std::mutex> node_locker(node_info->mtx_);
-        sqlite3_hdl_sptr ro_hdl;
-        sqlite3_hdl_sptr rw_hdl;
-        ro_hdl.swap(node_info->s_ro_hdl_);
-        rw_hdl.swap(node_info->s_rw_hdl_);
-        node_info->dbfile_status_ = dbfile_status_t::wait_for_move;
-        node_info->hdl_status_ = hdl_status_t::busy;
-
-        auto new_filepath = make_filepath(
-            _path, file_prefix_, file_suffix_,
-            node_info->index_id__st(), node_info->node_id__st());
-        auto old_filepath = node_info->filepath__st();
-
-        if (ro_hdl) {
-            auto hdl_data = std::static_pointer_cast<__hdl_onclose_data>(ro_hdl->userdata());
-            if (hdl_data) {
-                std::lock_guard<std::mutex> data_lock(hdl_data->mtx_);
-                hdl_data->dbfile_status_ = dbfile_status_t::wait_for_move;
-                hdl_data->old_filepath_ = old_filepath;
-                hdl_data->new_filepath_ = new_filepath;
-            }
+        else if (std::find(state->copies_.begin(), state->copies_.end(), target) == state->copies_.end()) {
+            state->copies_.push_back(target);
         }
-        if (rw_hdl) {
-            auto hdl_data = std::static_pointer_cast<__hdl_onclose_data>(rw_hdl->userdata());
-            if (hdl_data) {
-                std::lock_guard<std::mutex> data_lock(hdl_data->mtx_);
-                hdl_data->dbfile_status_ = dbfile_status_t::wait_for_move;
-                hdl_data->old_filepath_ = old_filepath;
-                hdl_data->new_filepath_ = new_filepath;
-            }
-        }
-        node_locker.unlock();
+        node->hdl_status_ = hdl_status_t::busy;
+        // Pins protect the last close until both mutexes are released.
+        node->release_hdl__st();
     }
-
     return mgpp::err::make_ok();
 }
 
 inline mgpp::err sqlite3_sequence::set_dir_path_and_nothing(const memepp::string& _path)
 {
+    operation_guard guard(*this, true);
+    if (!guard.acquired)
+        return mgpp::err{ MGEC__BUSY, "sequence is busy" };
     if (dir_path() == _path)
         return mgpp::err::make_ok();
+    auto pending = check_pending_moves(false);
+    if (pending)
+        return pending;
 
     std::error_code ecode;
     if (ghc::filesystem::is_regular_file(mm_to<memepp::native_string>(_path), ecode))
@@ -961,6 +1215,7 @@ inline mgpp::err sqlite3_sequence::set_dir_path_and_nothing(const memepp::string
         std::unique_lock<std::mutex> locker(mtx_);
         dir_path_ = _path;
         detached.swap(index_infos_);
+        opened_id_tuples_.clear();
     }
 
     return mgpp::err::make_ok();
@@ -968,211 +1223,13 @@ inline mgpp::err sqlite3_sequence::set_dir_path_and_nothing(const memepp::string
 
 inline mgpp::err sqlite3_sequence::copy_all_to_path(const memepp::string& _path)
 {
-    auto dst_dirpath = ghc::filesystem::path{ mm_to<memepp::native_string>(_path) };
-    auto src_dirpath = mm_to<memepp::native_string>(dir_path());
-    if (src_dirpath == dst_dirpath)
-        return mgpp::err::make_ok();
-
-    std::error_code ecode;
-    if (ghc::filesystem::is_regular_file(dst_dirpath, ecode))
-        return mgpp::err{ MGEC__ERR, "path is a file" };
-    if (ecode && ecode != std::make_error_condition(std::errc::no_such_file_or_directory))
-        return mgpp::into_err(ecode);
-
-    auto ec = check_and_create_dirs(_path.data(), _path.size(), true);
-    if (ec) {
-        return mgpp::err{ ec, "create dirs failed" };
-    }
-
-    std::unique_lock<std::mutex> locker(mtx_);
-    //dir_path_ = _path;
-    locker.unlock();
-
-    if (!ghc::filesystem::is_directory(src_dirpath, ecode))
-        return mgpp::err::make_ok();
-    if (ecode)
-        return mgpp::into_err(ecode);
-
-    auto dir_iter = ghc::filesystem::directory_iterator(src_dirpath, ecode);
-    auto dir_end  = ghc::filesystem::directory_iterator();
-    if (ecode)
-        return mgpp::into_err(ecode);
-
-    mgpp::err first_err = mgpp::err::make_ok();
-
-    for (; dir_iter != dir_end; ++dir_iter)
-    {
-        if (!ghc::filesystem::is_directory(dir_iter->status(ecode)))
-            continue;
-        if (ecode) {
-            continue;
-        }
-
-        auto index_name = dir_iter->path().filename().string();
-        auto index_iter = ghc::filesystem::directory_iterator(dir_iter->path(), ecode);
-        auto index_end  = ghc::filesystem::directory_iterator();
-        auto index_id   = static_cast<index_id_t>(atoll(index_name.data()));
-        if (ecode)
-            return mgpp::into_err(ecode);
-
-        auto dst_index_path = fmt::format("{}/{}", _path, index_name);
-        ec = check_and_create_dirs(dst_index_path.data(), dst_index_path.size(), true);
-        if (ec) {
-            return mgpp::err{ ec, "create dirs failed" };
-        }
-
-        __index_info_sptr index_info;
-        locker.lock();
-        auto iit = index_infos_.find(index_id);
-        if (iit != index_infos_.end())
-            index_info = iit->second;
-        locker.unlock();
-        if (!index_info) {
-            auto file_suffix = mm_into<memepp::native_string>(memepp::string{ "." + file_suffix_ });
-            
-            for (; index_iter != index_end; ++index_iter)
-            {
-                if (index_iter->path().extension().native() != file_suffix)
-                    continue;
-                
-                if (!ghc::filesystem::exists(index_iter->path(), ecode))
-                    continue;
-                if (ecode) {
-                    continue;
-                }
-
-                copy_sqlite_file(
-                    index_iter->path(),
-                    fmt::format("{}/{}", dst_index_path, index_iter->path().filename().string()), 
-                    ecode
-                );
-                if (ecode && first_err.ok())
-                    first_err = mgpp::into_err(ecode);
-            }
-            continue;
-        }
-
-        for (; index_iter != index_end; ++index_iter)
-        {
-            if (!ghc::filesystem::is_regular_file(index_iter->status(ecode)))
-                continue;
-            if (ecode) {
-                continue;
-            }
-
-            auto node_name = index_iter->path().filename().string();
-
-            std::vector<memepp::string_view> node_name_parts;
-            memepp::split(memepp::view(node_name), ".",
-                memepp::split_behavior_t::skip_empty_parts, std::back_inserter(node_name_parts));
-
-            if (node_name_parts.size() != 3)
-                continue;
-
-            auto node_id = static_cast<node_id_t>(atoll(node_name_parts[1].to_string().data()));
-
-            __node_info_sptr node_info;
-            std::unique_lock<std::mutex> index_locker(index_info->mtx_);
-            auto nit = index_info->nodes_.find(node_id);
-            if (nit != index_info->nodes_.end())
-                node_info = nit->second;
-            index_locker.unlock();
-
-            if (!node_info) {
-                //std::error_code ecode;
-                copy_sqlite_file(
-                    index_iter->path(),
-                    fmt::format("{}/{}", dst_index_path, index_iter->path().filename().string()), 
-                    ecode
-                );
-                if (ecode && first_err.ok())
-                    first_err = mgpp::into_err(ecode);
-                continue;
-            }
-
-            std::unique_lock<std::mutex> node_locker(node_info->mtx_);
-            auto node_filepath = node_info->filepath__st();
-            if (index_iter->path() != ghc::filesystem::path{ mm_into<memepp::native_string>(node_filepath) })
-            {
-                node_locker.unlock();
-                continue;
-            }
-
-            if (node_info->has_hdl_ref__st())
-            {
-                // The file cannot be copied while a caller still holds a
-                // handle to this node. Mark the node busy so new handle
-                // requests fail fast, release the sequence's own handle
-                // reference so the handle closes as soon as the caller lets
-                // go, and let on_close_hdl copy the file and reset the status.
-                node_info->hdl_status_ = hdl_status_t::busy;
-
-                auto dst_filepath = fmt::format("{}/{}", dst_index_path, node_name);
-                auto dst_path = memepp::string{
-                    dst_filepath.c_str(), static_cast<mmint_t>(dst_filepath.size()) };
-                bool already_requested = false;
-                for (const auto& copy_to : node_info->copy_to_list_)
-                {
-                    if (std::get<1>(copy_to) == dst_path)
-                    {
-                        already_requested = true;
-                        break;
-                    }
-                }
-                if (!already_requested)
-                {
-                    node_info->copy_to_list_.emplace_back(mgu_timestamp_get(), dst_path);
-
-                    // Also keep the request on the handles themselves so it is
-                    // still honoured when the sequence is destroyed before the
-                    // handle is closed.
-                    auto attach_copy = [&](const sqlite3_hdl_sptr& _hdl)
-                    {
-                        if (!_hdl)
-                            return;
-                        auto hdl_data = std::static_pointer_cast<__hdl_onclose_data>(_hdl->userdata());
-                        if (!hdl_data)
-                            return;
-                        std::lock_guard<std::mutex> data_lock(hdl_data->mtx_);
-                        hdl_data->copy_to_list_.emplace_back(node_filepath, dst_path);
-                    };
-                    attach_copy(node_info->s_rw_hdl_);
-                    attach_copy(node_info->s_ro_hdl_);
-                }
-
-                sqlite3_hdl_sptr ro_hdl;
-                sqlite3_hdl_sptr rw_hdl;
-                ro_hdl.swap(node_info->s_ro_hdl_);
-                rw_hdl.swap(node_info->s_rw_hdl_);
-                node_locker.unlock();
-                continue;
-            }
-
-            do {
-                sqlite3_hdl_sptr ro_hdl;
-                sqlite3_hdl_sptr rw_hdl;
-                ro_hdl.swap(node_info->s_ro_hdl_);
-                rw_hdl.swap(node_info->s_rw_hdl_);
-                node_locker.unlock();
-            } while (0);
-
-            copy_sqlite_file(
-                index_iter->path(),
-                fmt::format("{}/{}", dst_index_path, node_name),
-                ecode);
-            if (ecode && first_err.ok())
-                first_err = mgpp::into_err(ecode);
-
-        }
-    }
-
-    return first_err;
+    return transfer_files(_path, false);
 }
 
 inline void sqlite3_sequence::set_file_prefix(const memepp::string& _prefix)
 {
     std::lock_guard<std::mutex> locker(mtx_);
-    if (index_infos_.empty()) {
+    if (index_infos_.empty() && !bulk_active_ && !active_opens_) {
         file_prefix_ = _prefix;
     }
 }
@@ -1180,7 +1237,7 @@ inline void sqlite3_sequence::set_file_prefix(const memepp::string& _prefix)
 inline void sqlite3_sequence::set_file_suffix(const memepp::string& _suffix)
 {
     std::lock_guard<std::mutex> locker(mtx_);
-    if (index_infos_.empty()) {
+    if (index_infos_.empty() && !bulk_active_ && !active_opens_) {
         file_suffix_ = _suffix;
     }
 }
@@ -1204,7 +1261,7 @@ inline void sqlite3_sequence::set_max_kb(mmint_t _max_kb)
 inline void sqlite3_sequence::set_max_hdl_count(mmint_t _count)
 {
     std::lock_guard<std::mutex> locker(mtx_);
-    max_hdl_count_ = _count;
+    max_hdl_count_ = _count < 0 ? 0 : _count;
 }
 
 inline void sqlite3_sequence::set_log_cb(const log_cb_t& _cb)
@@ -1314,14 +1371,16 @@ inline outcome::checked<sqlite3_hdl_sptr, mgpp::err>
 inline outcome::checked<sqlite3_hdl_sptr, mgpp::err>
     sqlite3_sequence::get_hdl(index_id_t _index, node_id_t _node, bool _is_readonly, bool _create_if_not_exist)
 {
-
+    operation_guard guard(*this, false);
+    if (!guard.acquired)
+        return outcome::failure(mgpp::err{ MGEC__BUSY, "sequence is busy" });
     std::error_code ecode;
     std::unique_lock<std::mutex> locker(mtx_);
     __index_info_sptr index_info;
     auto iit = index_infos_.find(_index);
     if (iit == index_infos_.end()) {
         
-        auto ec = check_and_create_dirs(dir_path_.c_str(), dir_path_.size(), true);
+        auto ec = check_and_create_dirs(dir_path_.c_str(), dir_path_.size(), _create_if_not_exist);
         if (ec != 0) {
             return outcome::failure(mgpp::err{ 
                 ec, _create_if_not_exist ? "failed to create directory": "directory not exists" });
@@ -1366,6 +1425,7 @@ inline outcome::checked<sqlite3_hdl_sptr, mgpp::err>
         }
 
         auto ninfo = std::make_shared<__node_info>();
+        ninfo->index_ = index_info;
         ninfo->index_id_ = _index;
         ninfo->node_id_  = _node;
         
@@ -1380,33 +1440,8 @@ inline outcome::checked<sqlite3_hdl_sptr, mgpp::err>
     index_locker.unlock();
 
     std::unique_lock<std::mutex> node_locker(node_info->mtx_);
-    //if (node_info->db_file_status_ == dbfile_status_t::wait_for_move)
-    //{
-    //    if (has_create_node) {
-    //        index_locker.lock();
-    //        index_info->nodes_.erase(_node);
-    //        index_locker.unlock();
-    //    }
-    //    
-    //}
-
     if (node_info->db_file_status__st() == dbfile_status_t::wait_for_remove)
-    {
-        node_locker.unlock();
-        
-        if (has_create_node) {
-            index_locker.lock();
-            index_info->nodes_.erase(_node);
-            index_locker.unlock();
-        }
-
-        auto err = node_info->try_remove();
-        if (err) {
-            return outcome::failure(err);
-        }
-
-        return outcome::failure(mgpp::err{ MGEC__BUSY, "database is wait for delete" });
-    }
+        return outcome::failure(mgpp::err{ MGEC__BUSY, "deletion is pending" });
 
     if (node_info->hdl_status__st() == hdl_status_t::unavailabled)
     {
@@ -1446,17 +1481,14 @@ inline outcome::checked<sqlite3_hdl_sptr, mgpp::err>
         return outcome::failure(mgpp::err{ MGEC__AGAIN, "handle is wait for close" });
     }
     
-    if (_is_readonly) {
-        if (node_info->s_ro_hdl_) {
-            node_info->last_access_ts_ = mgu_timestamp_get();
-            return outcome::success(node_info->s_ro_hdl_);
-        }
-    }
-    else {
-        if (node_info->s_rw_hdl_) {
-            node_info->last_access_ts_ = mgu_timestamp_get();
-            return outcome::success(node_info->s_rw_hdl_);
-        }
+    // The cache may have evicted its strong reference while a caller kept
+    // the connection open. Reuse it instead of creating a second connection.
+    if (!node_info->failed_init_.expired())
+        return outcome::failure(mgpp::err{ MGEC__BUSY, "failed initializer still owns the handle" });
+    auto existing = (_is_readonly ? node_info->w_ro_hdl_ : node_info->w_rw_hdl_).lock();
+    if (existing) {
+        node_info->last_access_ts_ = mgu_timestamp_get();
+        return outcome::success(existing);
     }
 
     // A cached node info can outlive its database file (cleanup, external
@@ -1472,10 +1504,37 @@ inline outcome::checked<sqlite3_hdl_sptr, mgpp::err>
             return outcome::failure(mgpp::err{ MGEC__NOENT, "node not exists" });
     }
     
+    auto lease = node_info->lease_.lock();
+    if (lease && node_info->w_ro_hdl_.expired() && node_info->w_rw_hdl_.expired() &&
+        node_info->close_state_->has_live_handles())
+        return outcome::failure(mgpp::err{ MGEC__BUSY, "native statement is still active" });
+    if (!lease) {
+        lease = std::make_shared<file_lease>();
+        auto path = mm_to<memepp::native_string>(node_info->filepath__st());
+        ecode = lease->acquire(path, lock_mode::shared);
+        if (ecode)
+            return outcome::failure(mgpp::into_err(ecode));
+        ecode = check_interrupted(path);
+        if (ecode)
+            return outcome::failure(mgpp::into_err(ecode));
+        node_info->lease_ = lease;
+    }
     node_info->hdl_status_ = hdl_status_t::opening;
     node_locker.unlock();
 
-    check_hdl_limit_and_clean();
+    auto restore_on_error = mgpp::util::scope_cleanup__create([&] {
+        std::unique_lock<std::mutex> lock(node_info->mtx_);
+        if (!has_create_node || !node_info->failed_init_.expired()) {
+            node_info->hdl_status_ = hdl_status_t::ok;
+            return;
+        }
+        node_info->hdl_status_ = hdl_status_t::unavailabled;
+        lock.unlock();
+        forget_node(node_info);
+    });
+    auto cleaned = check_hdl_limit_and_clean();
+    if (!cleaned)
+        return outcome::failure(cleaned.error());
 
     int create_flags;
     if (_is_readonly) {
@@ -1488,23 +1547,8 @@ inline outcome::checked<sqlite3_hdl_sptr, mgpp::err>
     }
     auto node_u8path = filepath(_index, _node);
     auto hdl_ret = sqlite3_hdl::open_to_shared(node_u8path.data(), create_flags);
-    if (!hdl_ret) {
-        std::error_code exists_ec;
-        bool file_missing = !ghc::filesystem::exists(
-            mm_to<memepp::native_string>(node_u8path), exists_ec) && !exists_ec;
-        node_locker.lock();
-        bool has_ex_hdl = (node_info->has_hdl_ref__st());
-        node_info->hdl_status_ = hdl_status_t::unavailabled;
-        node_locker.unlock();
-        if ((has_create_node || file_missing) && !has_ex_hdl)
-        {
-            index_locker.lock();
-            index_info->nodes_.erase(_node);
-            index_locker.unlock();
-        }
-        
+    if (!hdl_ret)
         return outcome::failure(hdl_ret.error());
-    }
 
     if (!_is_readonly) {
         hdl_ret.value()->do_write("PRAGMA journal_mode = WAL;");
@@ -1515,22 +1559,26 @@ inline outcome::checked<sqlite3_hdl_sptr, mgpp::err>
     auto table_name = table_name_;
     locker.unlock();
 
-    auto cb_cleanup = mgpp::util::scope_cleanup__create([&]
+    // Attach lifetime tracking before the callback can pass the handle to
+    // another thread, even when initialization subsequently throws.
+    auto data = std::make_shared<__hdl_onclose_data>();
+    data->seq_ = weak_from_this();
+    data->node_info_ = node_info;
+    data->lease_ = lease;
+    data->close_state_ = node_info->close_state_;
     {
-        node_locker.lock();
-        node_info->hdl_status_ = hdl_status_t::unavailabled;
-        bool has_ex_hdl = node_info->has_hdl_ref__st();
-        node_locker.unlock();
-
-        if (has_create_node && !has_ex_hdl) {
-            index_locker.lock();
-            index_info->nodes_.erase(_node);
-            index_locker.unlock();
-        }
-    });
+        std::lock_guard<std::mutex> state_locker(data->close_state_->mtx_);
+        ++data->close_state_->live_hdl_count_;
+    }
+    hdl_ret.value()->owner_close_ = [data] { on_close_hdl(data); };
     try {
-        if (!_is_readonly && open_after_create_table_cb)
+        if (!_is_readonly && open_after_create_table_cb) {
+            {
+                std::lock_guard<std::mutex> lock(node_info->mtx_);
+                node_info->failed_init_ = hdl_ret.value();
+            }
             (*open_after_create_table_cb)(hdl_ret.value(), table_name, _index, _node);
+        }
     }
     catch (std::exception& ex) {
         return outcome::failure(mgpp::err{ MGEC__ERR, ex.what() });
@@ -1538,33 +1586,15 @@ inline outcome::checked<sqlite3_hdl_sptr, mgpp::err>
     catch (...) {
         return outcome::failure(mgpp::err{ MGEC__ERR, "unknown exception" });
     }
-    cb_cleanup.cancel();
+    restore_on_error.cancel();
 
     node_locker.lock();
     node_info->set_hdl__st(_is_readonly, hdl_ret.value());
     node_info->hdl_status_ = hdl_status_t::ok;
     node_info->last_access_ts_ = mgu_timestamp_get();
 
-    auto data  = std::make_shared<__hdl_onclose_data>();
-    data->seq_ = shared_from_this();
-    data->index_id_ = _index;
-    data->node_id_  = _node;
-    data->is_readonly_ = _is_readonly;
-    data->node_info_ = node_info;
-    data->close_state_ = node_info->close_state_;
-    if (data->close_state_) {
-        std::lock_guard<std::mutex> state_locker(data->close_state_->mtx_);
-        ++data->close_state_->live_hdl_count_;
-    }
-    {
-        std::lock_guard<std::mutex> data_lock(data->mtx_);
-        data->dbfile_status_ = node_info->db_file_status__st();
-        data->old_filepath_ = node_info->filepath__st();
-    }
+    node_info->failed_init_.reset();
     node_locker.unlock();
-
-    hdl_ret.value()->set_userdata(data);
-    hdl_ret.value()->set_close_cb(on_close_hdl);
     
     locker.lock();
     opened_id_tuples_.push_back(std::make_tuple(_index, _node));
@@ -1591,6 +1621,9 @@ inline void sqlite3_sequence::log(level_t _level, const memepp::string_view& _ms
 inline outcome::checked<sqlite3_sequence::count_t, mgpp::err>
     sqlite3_sequence::check_hdl_limit_and_clean()
 {
+    operation_guard guard(*this, false);
+    if (!guard.acquired)
+        return outcome::failure(mgpp::err{ MGEC__BUSY, "sequence is busy" });
     std::deque<std::tuple<index_id_t, node_id_t>> id_tuples;
     std::unique_lock self_locker(mtx_);
     if (max_hdl_count_ >= static_cast<mmint_t>(opened_id_tuples_.size()))
@@ -1618,8 +1651,8 @@ inline outcome::checked<sqlite3_sequence::count_t, mgpp::err>
         self_locker.unlock();
 
         std::unique_lock index_locker(index_info->mtx_);
-        auto node_it = index_it->second->nodes_.find(node_id);
-        if (node_it == index_it->second->nodes_.end()) 
+        auto node_it = index_info->nodes_.find(node_id);
+        if (node_it == index_info->nodes_.end())
             continue;
         
         auto node_info = node_it->second;
@@ -1645,546 +1678,174 @@ inline outcome::checked<sqlite3_sequence::count_t, mgpp::err>
 inline outcome::checked<sqlite3_sequence::count_t, mgpp::err> 
     sqlite3_sequence::try_clean_dir_to_limit(sort_t _sort)
 {
-    auto dir_u8path = dir_path();
-    log(level_t::trace, mm_view(
-        fmt::format("try_clean_dir_to_limit; sort='{}', dir_path='{}'", 
-        (_sort == sort_t::node_asc ? "node_asc" : "node_desc"), dir_u8path)));
+    operation_guard guard(*this, true);
+    if (!guard.acquired)
+        return outcome::failure(mgpp::err{ MGEC__BUSY, "sequence is busy" });
+    log(level_t::trace, mm_view(fmt::format("try_clean_dir_to_limit dir='{}'", dir_path())));
+    std::unique_lock<std::mutex> lock(mtx_);
+    if (max_kb_ < 0)
+        return outcome::failure(mgpp::err{ MGEC__INVAL, "negative database size limit" });
+    auto kb = static_cast<std::uintmax_t>(max_kb_);
+    lock.unlock();
 
-    if (mgfs__is_exist_dir(dir_u8path.c_str(), dir_u8path.size()) != 1) 
-    {
-        return outcome::failure(mgpp::err{ MGEC__NOENT, "dir not exists" });
-    }
+    std::vector<node_file> files;
+    auto ec = scan_files(files);
+    if (ec)
+        return outcome::failure(mgpp::into_err(ec));
 
-    std::error_code remove_err;
-    mmint_t total_kb = 0;
-    size_t total_count = 0;
-    std::map<node_id_t, std::set<index_id_t>> all_nodes;
-    auto file_suffix = mm_into<memepp::native_string>(memepp::string{ "." + file_suffix_ });
-    
-    std::error_code ecode;
-    auto dir_path = mm_to<memepp::native_string>(dir_u8path);
-    auto dir_iter = ghc::filesystem::directory_iterator(dir_path, ecode);
-    auto dir_end  = ghc::filesystem::directory_iterator();
-    if (ecode) {
-        return outcome::failure(mgpp::into_err(ecode));
-    }
-
-    for (; dir_iter != dir_end; ++dir_iter) 
-    {
-        if (!ghc::filesystem::is_directory(dir_iter->status(ecode)))
-            continue;
-        if (ecode) {
-            continue;
-        }
-
-        auto index_name = dir_iter->path().filename().string();
-        auto index_iter = ghc::filesystem::directory_iterator(dir_iter->path(), ecode);
-        auto index_end  = ghc::filesystem::directory_iterator();
-        if (ecode) {
-            continue;
-        }
-        
-        auto index_id = atoll(index_name.data());
-        for (; index_iter != index_end; ++index_iter)
-        {
-            if (!ghc::filesystem::is_regular_file(index_iter->status(ecode)))
+    constexpr auto max_bytes = (std::numeric_limits<std::uintmax_t>::max)();
+    auto limit = kb > max_bytes / 1024 ? max_bytes : kb * 1024;
+    std::uintmax_t total = 0;
+    for (auto& file : files) {
+        for (auto suffix : {MMN_TEXT(""), MMN_TEXT("-wal"), MMN_TEXT("-shm")}) {
+            auto part = file.path;
+            part += suffix;
+            auto bytes = ghc::filesystem::file_size(part, ec);
+            // WAL and shared memory may disappear on the last close.
+            if (*suffix && ec == std::errc::no_such_file_or_directory)
                 continue;
-            if (ecode) {
-                continue;
-            }
-
-            auto  node_name = index_iter->path().filename().string();
-            auto& node_path = index_iter->path();
-
-            auto fsize = ghc::filesystem::file_size(node_path, ecode);
-            if (!ecode) {
-                total_kb += (fsize / 1024);
-            }
-            
-            if (node_path.extension().native() != file_suffix)
-                continue;
-
-            if (!ghc::filesystem::exists(node_path, ecode))
-                continue;
-            if (ecode) {
-                continue;
-            }
-            
-            std::vector<memepp::string_view> node_name_parts;
-            memepp::split(memepp::view(node_name), ".", 
-                memepp::split_behavior_t::skip_empty_parts, std::back_inserter(node_name_parts));
-
-            if (node_name_parts.size() != 3)
-                continue;
-            
-            auto node_id = static_cast<node_id_t>(atoll(node_name_parts[1].to_string().data()));
-
-            all_nodes[node_id].emplace(index_id);
-            ++total_count;
+            if (ec)
+                return outcome::failure(mgpp::into_err(ec));
+            if (bytes > max_bytes - total)
+                return outcome::failure(mgpp::err{ MGEC__ERR, "database size overflow" });
+            file.bytes += bytes;
+            total += bytes;
         }
     }
-
-    count_t count = 0;
-
-    if (total_kb <= max_kb_) {
-        log(level_t::info, mm_view(
-            fmt::format("try_clean_dir_to_limit; total_kb={}, max_kb_limit={}, no need to clean", 
-            total_kb, max_kb_)));
-        return outcome::success(count);
-    }
-
-    auto avg_kb = total_count > 0 ? double(total_kb) / total_count : double(total_kb);
-    if (MG_SYM__LIKELY(avg_kb == 0))
-    {
-        log(level_t::info, mm_view(
-            fmt::format("try_clean_dir_to_limit; total_kb={}, max_kb_limit={}, no need to clean", 
-            total_kb, max_kb_)));
-        return outcome::success(count);
-    }
-
-    auto del_count = (total_kb - max_kb_) / avg_kb;
-    if (MG_SYM__LIKELY(del_count <= 0))
-    {
-        log(level_t::info, mm_view(
-            fmt::format("try_clean_dir_to_limit; total_kb={}, max_kb_limit={}, no need to clean", 
-            total_kb, max_kb_)));
-        return outcome::success(count);
-    }
-
-    std::map<index_id_t, std::set<node_id_t>> dels;
-    if (_sort == sort_t::node_asc) 
-    {
-        for (auto nit = all_nodes.begin(); nit != all_nodes.end(); ++nit) 
-        {
-            auto& indexs = nit->second;
-            for (auto iit = indexs.begin(); iit != indexs.end(); ++iit)
-            {
-                if (count >= del_count) 
-                    break;
-                ++count;
-                
-                dels[*iit].emplace(nit->first);
-            }
-        }
-    }
-    else {
-        for (auto nit = all_nodes.rbegin(); nit != all_nodes.rend(); ++nit) 
-        {
-            auto& indexs = nit->second;
-            for (auto iit = indexs.rbegin(); iit != indexs.rend(); ++iit)
-            {
-                if (count >= del_count) 
-                    break;
-                
-                dels[*iit].emplace(nit->first);
-                ++count;
-            }
-        }
-    }
-
-    count = 0;
-    for (auto& delIt : dels) 
-    {
-        auto index_id = delIt.first;
-        auto& nodes = delIt.second;
-
-        std::unique_lock<std::mutex> locker(mtx_);
-        auto iit = index_infos_.find(index_id);
-        if (iit == index_infos_.end()) {
-            locker.unlock();
-            for (auto node_id : nodes) {
-                auto fpath = filepath(index_id, node_id);
-                log(level_t::trace, mm_view(
-                    fmt::format("try_clean_dir_to_limit; remove file operations; the file has been idle; file_path='{}'", fpath)));
-                remove_sqlite_file(mm_to<memepp::native_string>(fpath), ecode);
-                if (ecode && !remove_err)
-                    remove_err = ecode;
-                ++count;
-            }
-            continue;
-        }
-        auto index_info = iit->second;
-        locker.unlock();
-
-        for (auto node_id : nodes) 
-        {
-            std::unique_lock<std::mutex> index_locker(index_info->mtx_);
-            auto nit = index_info->nodes_.find(node_id);
-            if (nit == index_info->nodes_.end()) {
-                index_locker.unlock();
-
-                auto fpath = filepath(index_id, node_id);
-                log(level_t::trace, mm_view(
-                    fmt::format("try_clean_dir_to_limit; remove file operations; the file has been idle; file_path='{}'", fpath)));
-                remove_sqlite_file(mm_to<memepp::native_string>(fpath), ecode);
-                if (ecode && !remove_err)
-                    remove_err = ecode;
-                ++count;
-                continue;
-            }
-
-            auto node_info = nit->second;
-            index_locker.unlock();
-
-            std::unique_lock<std::mutex> node_locker(node_info->mtx_);
-            if (node_info->db_file_status__st() == dbfile_status_t::wait_for_remove
-                || node_info->removing_
-                || node_info->hdl_status__st() == hdl_status_t::opening
-                || node_info->hdl_status__st() == hdl_status_t::busy)
-            {
-                // Another cleanup, open or close path is already handling this
-                // node; it is serialized through the node mutex below.
-                node_locker.unlock();
-                continue;
-            }
-
-            if (node_info->has_hdl_ref__st())
-            {
-                auto fpath = node_info->filepath__st();
-                auto hdls = defer_remove_file(node_info);
-                (void)hdls;
-                ++count;
-                node_locker.unlock();
-                log(level_t::trace, mm_view(
-                    fmt::format("try_clean_dir_to_limit; remove file operations; wait for remove; file_path='{}'", fpath)));
-                continue;
-            }
-
-            // No external business handle: remove immediately. Mark the node
-            // unavailable before unlocking so a concurrent get_hdl cannot open
-            // the database while the file is being deleted.
-            auto fpath = node_info->filepath__st();
-            node_info->removing_ = true;
-            node_info->hdl_status_ = hdl_status_t::unavailabled;
-            {
-                auto hdls = node_info->release_hdl__st();
-                (void)hdls;
-                node_locker.unlock();
-            }
-
-            auto native_fpath = mm_to<memepp::native_string>(fpath);
-            if (ghc::filesystem::exists(native_fpath, ecode) && !ecode)
-            {
-                log(level_t::trace, mm_view(
-                    fmt::format("try_clean_dir_to_limit; remove file operations; file_path='{}'", fpath)));
-                remove_sqlite_file(native_fpath, ecode);
-                if (ecode && !remove_err)
-                    remove_err = ecode;
-            }
-            if (!ecode)
-            {
-                index_locker.lock();
-                auto erase_it = index_info->nodes_.find(node_id);
-                if (erase_it != index_info->nodes_.end() && erase_it->second == node_info)
-                    index_info->nodes_.erase(erase_it);
-                index_locker.unlock();
-            }
-            else
-            {
-                node_locker.lock();
-                node_info->removing_ = false;
-                node_info->hdl_status_ = hdl_status_t::ok;
-                node_locker.unlock();
-            }
-            ++count;
-        }
-    }
-
-    log(level_t::info, mm_view(
-        fmt::format("try_clean_dir_to_limit; total_kb={}, removed avg_kb={}, removed count={}", 
-        total_kb, avg_kb, count)));
-    if (remove_err)
-        return outcome::failure(mgpp::into_err(remove_err));
-    return outcome::success(count);
+    if (total <= limit)
+        return outcome::success(0);
+    std::sort(files.begin(), files.end(), [_sort](const node_file& a, const node_file& b) {
+        if (a.node != b.node)
+            return _sort == sort_t::node_asc ? a.node < b.node : a.node > b.node;
+        return a.index < b.index;
+    });
+    size_t count = 0;
+    while (total > limit && count < files.size())
+        total -= files[count++].bytes;
+    files.resize(count);
+    return remove_nodes(files);
 }
 
-inline outcome::checked<sqlite3_sequence::count_t, mgpp::err> 
-    sqlite3_sequence::try_clean_dir_by_removing_out_of_range(
-        node_id_t _less_than_node, node_id_t _more_than_node)
+inline outcome::checked<sqlite3_sequence::count_t, mgpp::err>
+sqlite3_sequence::try_clean_dir_by_removing_out_of_range(
+    node_id_t _less_than_node, node_id_t _more_than_node)
 {
-    auto dir_u8path = dir_path();
-    log(level_t::trace, mm_view(
-        fmt::format("try_clean_dir_by_removing_out_of_range; dir_path='{}'", dir_u8path)));
+    operation_guard guard(*this, true);
+    if (!guard.acquired)
+        return outcome::failure(mgpp::err{ MGEC__BUSY, "sequence is busy" });
+    log(level_t::trace, mm_view(fmt::format("try_clean_dir_by_removing_out_of_range dir='{}'", dir_path())));
+    std::vector<node_file> files;
+    auto ec = scan_files(files);
+    if (ec)
+        return outcome::failure(mgpp::into_err(ec));
+    files.erase(std::remove_if(files.begin(), files.end(), [&](const node_file& file) {
+        return file.node > _less_than_node && file.node < _more_than_node;
+    }), files.end());
+    return remove_nodes(files);
+}
 
-    if (mgfs__is_exist_dir(dir_u8path.c_str(), dir_u8path.size()) != 1) 
+inline outcome::checked<sqlite3_sequence::count_t, mgpp::err>
+sqlite3_sequence::remove_nodes(const std::vector<node_file>& files)
+{
+    struct removal
     {
-        return outcome::failure(mgpp::err{ MGEC__NOENT, "dir not exists" });
+        const node_file* file;
+        __node_info_sptr node;
+        source_ptr source;
+        __hdl_tuple pins;
+    };
+
+    // Lock every selected source before deleting or queueing anything.
+    // A conflict on a later node must not leave earlier deletions pending.
+    std::vector<removal> plan;
+    plan.reserve(files.size());
+    for (const auto& file : files) {
+        auto node = find_node(file.index, file.node);
+        lease_ptr live;
+        __hdl_tuple pins;
+        if (node) {
+            std::lock_guard<std::mutex> lock(node->mtx_);
+            if (node->dbfile_status_ == dbfile_status_t::wait_for_remove)
+                continue;
+            if (!node->failed_init_.expired() || node->dbfile_status_ != dbfile_status_t::ok ||
+                node->hdl_status_ != hdl_status_t::ok)
+                return outcome::failure(mgpp::err{ MGEC__BUSY, "node is busy" });
+            live = node->lease_.lock();
+            if (node->needs_defer__st()) {
+                pins.ro = node->w_ro_hdl_.lock();
+                pins.rw = node->w_rw_hdl_.lock();
+                if (!pins.ro && !pins.rw)
+                    return outcome::failure(mgpp::err{ MGEC__BUSY, "node is closing" });
+            }
+        }
+        auto source = std::make_shared<exclusive_source>();
+        auto ec = source->acquire(file.path, live);
+        if (!ec)
+            ec = check_interrupted(file.path);
+        if (ec)
+            return outcome::failure(mgpp::into_err(ec));
+        plan.push_back({&file, node, std::move(source), std::move(pins)});
     }
 
-    std::error_code ecode;
-    auto dir_path = mm_to<memepp::native_string>(dir_u8path);
-    auto dir_iter = ghc::filesystem::directory_iterator(dir_path, ecode);
-    auto dir_end  = ghc::filesystem::directory_iterator();
-    if (ecode) {
-        return outcome::failure(mgpp::into_err(ecode));
+    for (auto& item : plan) {
+        if (!item.node || item.pins.ro || item.pins.rw)
+            continue;
+        if (!item.node->close_cached_handles())
+            return outcome::failure(mgpp::err{ MGEC__BUSY, "native statement is still active" });
     }
-
-    auto file_suffix = mm_into<memepp::native_string>(memepp::string{ "." + file_suffix_ });
 
     count_t count = 0;
-    std::error_code remove_err;
-    for (; dir_iter != dir_end; ++dir_iter) 
-    {
-        if (!ghc::filesystem::is_directory(dir_iter->status(ecode))) 
-            continue;
-        if (ecode) {
-            continue;
-        }
-
-        auto index_name = dir_iter->path().filename().string();
-        auto index_iter = ghc::filesystem::directory_iterator(dir_iter->path(), ecode);
-        auto index_end  = ghc::filesystem::directory_iterator();
-        if (ecode) {
-            continue;
-        }
-        
-        std::map<node_id_t, ghc::filesystem::path> node_paths;
-        for (; index_iter != index_end; ++index_iter)
-        {
-            if (index_iter->path().extension().native() != file_suffix)
-                continue;
-
-            if (!ghc::filesystem::exists(index_iter->path(), ecode))
-                continue;
-            if (ecode) {
-                continue;
-            }
-
-            if (!ghc::filesystem::is_regular_file(index_iter->status(ecode))) 
-                continue;
-            if (ecode) {
-                continue;
-            }
-
-            auto node_name = index_iter->path().filename().string();
-
-            std::vector<memepp::string_view> node_name_parts;
-            memepp::split(memepp::view(node_name), ".",
-                memepp::split_behavior_t::skip_empty_parts, std::back_inserter(node_name_parts));
-
-            if (node_name_parts.size() != 3)
-                continue;
-            
-            auto node_id = static_cast<node_id_t>(atoll(node_name_parts[1].to_string().data()));
-
-            if (node_id <= _less_than_node || node_id >= _more_than_node) 
-            {
-                node_paths.emplace(node_id, index_iter->path());
-            }
-        }
-
-        if (node_paths.empty())
-            continue;
-        
-        auto index_id = atoll(index_name.data());
-        
-        std::unique_lock<std::mutex> locker(mtx_);
-
-        auto iit = index_infos_.find(index_id);
-        if (iit == index_infos_.end()) {
-            locker.unlock();
-            for (auto path : node_paths) {
-                log(level_t::trace, mm_view(
-                    fmt::format("try_clean_dir_by_removing_out_of_range; "
-                        "remove file operations; the file has been idle; file_path='{}'", path.second.string())));
-                remove_sqlite_file(path.second, ecode);
-                if (ecode && !remove_err)
-                    remove_err = ecode;
-                ++count;
-            }
-            continue;
-        }
-
-        auto index_info = iit->second;
-        locker.unlock();
-
-        for (auto path : node_paths)
-        {
-            std::unique_lock<std::mutex> index_locker(index_info->mtx_);
-            auto nit = index_info->nodes_.find(path.first);
-            if (nit == index_info->nodes_.end()) {
-                index_locker.unlock();
-                log(level_t::trace, mm_view(
-                    fmt::format("try_clean_dir_by_removing_out_of_range; "
-                        "remove file operations; the file has been idle; file_path='{}'", path.second.string())));
-                remove_sqlite_file(path.second, ecode);
-                if (ecode && !remove_err)
-                    remove_err = ecode;
-                ++count;
-                continue;
-            }
-
-            auto node_info = nit->second;
-            index_locker.unlock();
-
-            std::unique_lock<std::mutex> node_locker(node_info->mtx_);
-            if (node_info->db_file_status__st() == dbfile_status_t::wait_for_remove
-                || node_info->removing_
-                || node_info->hdl_status__st() == hdl_status_t::opening
-                || node_info->hdl_status__st() == hdl_status_t::busy)
-            {
-                // Another cleanup, open or close path is already handling this
-                // node; it is serialized through the node mutex below.
-                node_locker.unlock();
-                continue;
-            }
-
-            if (node_info->has_hdl_ref__st())
-            {
-                auto fpath = node_info->filepath__st();
-                auto hdls = defer_remove_file(node_info);
-                (void)hdls;
-                ++count;
-                node_locker.unlock();
-                log(level_t::trace, mm_view(
-                    fmt::format("try_clean_dir_by_removing_out_of_range; "
-                        "remove file operations; wait for remove; file_path='{}'", fpath)));
-                continue;
-            }
-
-            // No external business handle: remove immediately. Mark the node
-            // unavailable before unlocking so a concurrent get_hdl cannot open
-            // the database while the file is being deleted.
-            auto fpath = node_info->filepath__st();
-            node_info->removing_ = true;
-            node_info->hdl_status_ = hdl_status_t::unavailabled;
-            {
-                auto hdls = node_info->release_hdl__st();
-                (void)hdls;
-                node_locker.unlock();
-            }
-            
-            if (ghc::filesystem::exists(path.second, ecode) && !ecode)
-            {
-                log(level_t::trace, mm_view(
-                    fmt::format("try_clean_dir_by_removing_out_of_range; "
-                        "remove file operations; file_path='{}'", path.second.string())));
-                remove_sqlite_file(path.second, ecode);
-                if (ecode && !remove_err)
-                    remove_err = ecode;
-            }
-            if (!ecode)
-            {
-                index_locker.lock();
-                auto erase_it = index_info->nodes_.find(path.first);
-                if (erase_it != index_info->nodes_.end() && erase_it->second == node_info)
-                    index_info->nodes_.erase(erase_it);
-                index_locker.unlock();
-            }
-            else
-            {
-                node_locker.lock();
-                node_info->removing_ = false;
-                node_info->hdl_status_ = hdl_status_t::ok;
-                node_locker.unlock();
-            }
+    for (auto& item : plan) {
+        auto& node = item.node;
+        if (item.pins.ro || item.pins.rw) {
+            std::lock_guard<std::mutex> lock(node->mtx_);
+            auto state = node->close_state_;
+            std::lock_guard<std::mutex> state_lock(state->mtx_);
+            state->pending_filepath_ = node->filepath__st();
+            state->pending_source_ = item.source;
+            node->dbfile_status_ = state->pending_status_ = dbfile_status_t::wait_for_remove;
+            node->hdl_status_ = hdl_status_t::unavailabled;
+            node->release_hdl__st(); // pins keep callbacks outside both locks
             ++count;
+            continue;
         }
-    }
 
-    log(level_t::trace, mm_view(
-        fmt::format("try_clean_dir_by_removing_out_of_range; removed count={}", count)));
-    if (remove_err)
-        return outcome::failure(mgpp::into_err(remove_err));
+        std::error_code ec;
+        bool removed = remove_locked(item.file->path, ec);
+        if (ec)
+            return outcome::failure(mgpp::into_err(ec));
+        if (node)
+            forget_node(node);
+        if (removed)
+            ++count;
+    }
+    log(level_t::info, mm_view(fmt::format("removed or scheduled {} nodes", count)));
     return outcome::success(count);
 }
 
 inline outcome::checked<sqlite3_sequence::count_t, mgpp::err> sqlite3_sequence::try_close_idle_hdl()
 {
-    std::unique_lock<std::mutex> locker(mtx_);
+    operation_guard guard(*this, false);
+    if (!guard.acquired)
+        return outcome::failure(mgpp::err{ MGEC__BUSY, "sequence is busy" });
 
-    if (index_infos_.empty()) {
-        return outcome::success(0);
-    }
-
-    auto curr_index_id = index_infos_.begin()->first;
-    locker.unlock();
-
+    std::unique_lock<std::mutex> lock(mtx_);
+    auto indexes = index_infos_;
+    auto idle_ms = max_idle_seconds_ * 1000;
+    lock.unlock();
     count_t count = 0;
-
-    for (bool is_iloop = true; is_iloop;) 
-    {
-        index_id_t next_index_id;
-        MEGOPP_UTIL__ON_SCOPE_CLEANUP([&]
-        {
-            curr_index_id = next_index_id;
-        });
-
-        locker.lock();
-        auto iit = index_infos_.find(curr_index_id);
-        if (iit == index_infos_.end()) 
-        {
-            //all_hdl_status_ = hdl_status_t::ok;
-            locker.unlock();
-            break;
-        }
-        auto index_info = iit->second;
-        iit = std::next(iit);
-        if (iit == index_infos_.end()) {
-            is_iloop = false;
-            next_index_id = -1;
-        }
-        else {
-            next_index_id = iit->first;
-        }
-        locker.unlock();
-
-        std::unique_lock<std::mutex> index_locker(index_info->mtx_);
-        if (index_info->nodes_.empty()) 
-        {
-            index_locker.unlock();
-            locker.lock();
-            index_infos_.erase(curr_index_id);
-            locker.unlock();
-            continue;
-        }
-        
-        auto curr_node_id = index_info->nodes_.begin()->first;
-        index_locker.unlock();
-
-        for (bool is_nloop = true; is_nloop;) 
-        {
-            node_id_t next_node_id;
-            MEGOPP_UTIL__ON_SCOPE_CLEANUP([&]
-            {
-                curr_node_id = next_node_id;
-            });
-
-            index_locker.lock();
-            auto nit = index_info->nodes_.find(curr_node_id);
-            if (nit == index_info->nodes_.end()) 
-            {
-                index_locker.unlock();
-                break;
-            }
-            auto node_info = nit->second;
-            nit = std::next(nit);
-            if (nit == index_info->nodes_.end()) {
-                is_nloop = false;
-                next_node_id = -1;
-            }
-            else {
-                next_node_id = nit->first;
-            }
-            index_locker.unlock();
-
-            std::unique_lock<std::mutex> node_locker(node_info->mtx_);
-            if (node_info->s_ro_hdl_.use_count() > 1 || node_info->s_rw_hdl_.use_count() > 1) 
-            {
+    for (auto& index : indexes) {
+        std::unique_lock<std::mutex> index_lock(index.second->mtx_);
+        auto nodes = index.second->nodes_;
+        index_lock.unlock();
+        for (auto& pair : nodes) {
+            auto& node = pair.second;
+            std::unique_lock<std::mutex> node_lock(node->mtx_);
+            if (!node->has_internal_hdl__st() || node->has_hdl_ref__st() ||
+                mgu_timestamp_get() - node->last_access_ts__st() < idle_ms)
                 continue;
-            }
-            
-            if (mgu_timestamp_get() - node_info->last_access_ts__st() < max_idle_seconds_ * 1000)
-            {
-                continue;
-            }
-
-            sqlite3_hdl_sptr ro_hdl;
-            sqlite3_hdl_sptr rw_hdl;
-            ro_hdl.swap(node_info->s_ro_hdl_);
-            rw_hdl.swap(node_info->s_rw_hdl_);
-            node_locker.unlock();
-            
+            auto handles = node->release_hdl__st();
+            node_lock.unlock();
             ++count;
         }
     }
@@ -2196,121 +1857,46 @@ inline outcome::checked<sqlite3_sequence::count_t, mgpp::err> sqlite3_sequence::
 inline outcome::checked<sqlite3_sequence::count_t, mgpp::err>
     sqlite3_sequence::try_checkpoint_idle_files(mmint_t _idle_seconds)
 {
+    log(level_t::trace, mm_view(fmt::format("try_checkpoint_idle_files dir='{}'", dir_path())));
     if (_idle_seconds < 0) {
         _idle_seconds = max_idle_seconds_;
     }
 
-    auto dir_u8path = dir_path();
-    log(level_t::trace, mm_view(
-        fmt::format("try_checkpoint_idle_files; idle_seconds='{}', dir_path='{}'", 
-            _idle_seconds, dir_u8path)));
+    operation_guard guard(*this, false);
+    if (!guard.acquired)
+        return outcome::failure(mgpp::err{ MGEC__BUSY, "sequence is busy" });
+    std::vector<node_file> files;
+    auto ec = scan_files(files, true);
+    if (ec)
+        return outcome::failure(mgpp::into_err(ec));
 
-    std::error_code ecode;
-    auto dir_path = mm_to<memepp::native_string>(dir_u8path);
-    auto dir_iter = ghc::filesystem::directory_iterator(dir_path, ecode);
-    auto dir_end  = ghc::filesystem::directory_iterator();
-    if (ecode) {
-        return outcome::failure(mgpp::into_err(ecode));
-    }
-
-    auto file_suffix = mm_into<memepp::native_string>(memepp::string{ "." + file_suffix_ + "-wal" });
-
-    std::map<index_id_t, std::set<node_id_t>> nodes;
     count_t count = 0;
-    for (; dir_iter != dir_end; ++dir_iter) 
-    {
-        if (!ghc::filesystem::is_directory(dir_iter->status(ecode)))
+    for (const auto& file : files) {
+        auto last_write = ghc::filesystem::last_write_time(file.path, ec);
+        if (ec)
             continue;
-        if (ecode) {
-            continue;
-        }
-
-        auto index_name = dir_iter->path().filename().string();
-        auto index_iter = ghc::filesystem::directory_iterator(dir_iter->path(), ecode);
-        auto index_end  = ghc::filesystem::directory_iterator();
-        if (ecode) {
-            continue;
-        }
-        
-        auto index_id = atoll(index_name.data());
-        for (; index_iter != index_end; ++index_iter)
-        {
-            if (!ghc::filesystem::is_regular_file(index_iter->status(ecode)))
-                continue;
-            if (ecode) {
-                continue;
-            }
-
-            auto& node_path = index_iter->path();
-            if (node_path.extension().native() != file_suffix)
-                continue;
-
-            auto last_write = ghc::filesystem::last_write_time(node_path, ecode);
-            if (ecode) {
-                continue;
-            }
-
-            auto now_time = std::chrono::system_clock::now();
-            auto last_mod_time = std::chrono::time_point_cast<std::chrono::system_clock::duration>(last_write);
-            auto duration_since_mod = std::chrono::duration_cast<std::chrono::milliseconds>(now_time - last_mod_time).count();
-
-            if (duration_since_mod < _idle_seconds * 1000) {
-                continue;
-            }
-
-            auto node_name = node_path.filename().string();
-            std::vector<memepp::string_view> node_name_parts;
-            memepp::split(memepp::view(node_name), ".", 
-                memepp::split_behavior_t::skip_empty_parts, std::back_inserter(node_name_parts));
-            
-            if (node_name_parts.size() != 3)
-                continue;
-            
-            auto node_id = static_cast<node_id_t>(atoll(node_name_parts[1].to_string().data()));
-            nodes[index_id].insert(node_id);
-        }
-    }
-    
-    for (auto& it : nodes) {
-        auto index_id  = it.first;
-        auto& node_ids = it.second;
-
-        __index_info_sptr index_info;
-        std::unique_lock<std::mutex> locker(mtx_);
-        auto iit = index_infos_.find(index_id);
-        if (iit == index_infos_.end())
+        auto age = std::chrono::system_clock::now() - last_write;
+        if (std::chrono::duration_cast<std::chrono::seconds>(age).count() < _idle_seconds)
             continue;
 
-        index_info = iit->second;
-        locker.unlock();
+        auto node = find_node(file.index, file.node);
+        if (!node)
+            continue;
+        std::unique_lock<std::mutex> node_lock(node->mtx_);
+        if (node->has_hdl_ref__st())
+            continue;
+        node_lock.unlock();
 
-        for (auto& node_id : node_ids) {
-            std::unique_lock index_locker(index_info->mtx_);
-            auto node_it = iit->second->nodes_.find(node_id);
-            if (node_it == iit->second->nodes_.end())
-                continue;
-            
-            auto node_info = node_it->second;
-            index_locker.unlock();
-            
-            std::unique_lock node_locker(node_info->mtx_);
-            if (node_info->has_hdl_ref__st())
-                continue;
-            node_locker.unlock();
-
-            auto result = get_rw_hdl(index_id, node_id, false);
-            if (!result) {
-                continue;
-            }
-            if (!result.value()) {
-                continue;
-            }
-
-            result.value()->do_write("PRAGMA wal_checkpoint(TRUNCATE);");
+        auto result = get_rw_hdl(file.index, file.node, false);
+        if (!result || !result.value())
+            continue;
+        auto rc = sqlite3_wal_checkpoint_v2(result.value()->native(), "main",
+            SQLITE_CHECKPOINT_TRUNCATE, nullptr, nullptr);
+        if (rc == SQLITE_OK)
             ++count;
-        }
+        else if (rc != SQLITE_BUSY && rc != SQLITE_LOCKED)
+            return outcome::failure(mgpp::err{ MGEC__ERR, sqlite3_errstr(rc) });
     }
-
     return outcome::success(count);
 }
 
@@ -2320,24 +1906,13 @@ inline mgpp::err sqlite3_sequence::global_init()
         return mgpp::err{ MGEC__ERR, "sqlite3 is not threadsafe" };
     }
 
-#if MG_OS__WIN_AVAIL    
-    static char __temp_directory[MAX_PATH] = { 0 };
-    if (__temp_directory[0] == 0) {
-        mgu_get_temp_path(__temp_directory, MAX_PATH);
-        strncat(__temp_directory, "/sqlite3_sequence_temp",
-            MAX_PATH - strlen(__temp_directory) - 1);
-    }
-
+#if MG_OS__WIN_AVAIL
     std::error_code ecode;
-    if (!ghc::filesystem::exists(__temp_directory, ecode) && !ecode)
-    {
-        ghc::filesystem::create_directories(__temp_directory, ecode);
-        if (ecode) {
-            return mgpp::err{ MGEC__ERR, "failed to create temp directory" };
-        }
-    }
-
-    //sqlite3_temp_directory = __temp_directory;
+    const auto temp = ghc::filesystem::temp_directory_path(ecode);
+    if (!ecode)
+        ghc::filesystem::create_directories(temp / "sqlite3_sequence_temp", ecode);
+    if (ecode)
+        return mgpp::into_err(ecode);
 #endif
     return mgpp::err::make_ok();
 }
@@ -2367,299 +1942,88 @@ inline memepp::string sqlite3_sequence::make_filepath(
 inline void sqlite3_sequence::on_close_hdl(const std::shared_ptr<void>& _userdata)
 {
     auto data = std::static_pointer_cast<__hdl_onclose_data>(_userdata);
-    if (!data) {
+    if (!data)
         return;
+    auto node = data->node_info_.lock();
+    auto state = data->close_state_;
+    {
+        // Serialize the last close with registering a pending action.
+        std::unique_lock<std::mutex> node_lock;
+        if (node)
+            node_lock = std::unique_lock<std::mutex>(node->mtx_);
+        std::lock_guard<std::mutex> lock(state->mtx_);
+        if (--state->live_hdl_count_ != 0 ||
+            (state->pending_status_ == dbfile_status_t::ok && state->copies_.empty()))
+            return;
     }
-
-    int remaining_hdls = 0;
-    dbfile_status_t pending_status = dbfile_status_t::ok;
-    memepp::string pending_filepath;
-    if (data->close_state_) {
-        std::lock_guard<std::mutex> state_locker(data->close_state_->mtx_);
-        if (data->close_state_->live_hdl_count_ > 0)
-            --data->close_state_->live_hdl_count_;
-        remaining_hdls = data->close_state_->live_hdl_count_;
-        pending_status = data->close_state_->pending_status_;
-        pending_filepath = data->close_state_->pending_filepath_;
-    }
-
     auto seq = data->seq_.lock();
-    if (!seq) {
-        // process file operations using persistent data when seq_ is expired
-        std::error_code ec;
-        dbfile_status_t db_status;
-        memepp::string old_filepath;
-        memepp::string new_filepath;
-        std::vector<std::pair<memepp::string, memepp::string>> copy_to_list;
-        {
-            std::lock_guard<std::mutex> data_lock(data->mtx_);
-            db_status = data->dbfile_status_;
-            old_filepath = data->old_filepath_;
-            new_filepath = data->new_filepath_;
-            copy_to_list.swap(data->copy_to_list_);
-        }
+    finish_pending(seq.get(), node, state);
+}
 
-        if (pending_status == dbfile_status_t::wait_for_remove) {
-            db_status = pending_status;
-            old_filepath = pending_filepath;
-        }
+inline std::error_code sqlite3_sequence::finish_pending(sqlite3_sequence* seq,
+    const __node_info_sptr& node, const std::shared_ptr<__node_close_state>& state)
+{
+    std::unique_lock<std::mutex> lock(state->mtx_);
+    if (state->running_ || state->live_hdl_count_)
+        return std::make_error_code(std::errc::device_or_resource_busy);
+    auto action = state->pending_status_;
+    if (action == dbfile_status_t::ok && state->copies_.empty())
+        return {};
+    state->running_ = true;
+    auto source = state->pending_filepath_;
+    auto src = mm_to<memepp::native_string>(source);
+    auto target = state->move_to_;
+    std::vector<target_ptr> copies;
+    copies.swap(state->copies_);
+    lock.unlock();
 
-        // Honour deferred copies before any pending remove/move touches the
-        // source file.
-        for (auto& copy_to : copy_to_list)
-        {
+    auto ec = check_interrupted(src);
+    if (!ec && action == dbfile_status_t::wait_for_move) {
+        rename_locked(src, target->path, overwrite_policy_t::reject_existing, ec);
+        if (!ec)
+            target->remove_marker = true;
+    }
+    else if (!ec && action == dbfile_status_t::wait_for_remove)
+        remove_locked(src, ec);
+    else if (!ec) {
+        for (const auto& dst : copies) {
             std::error_code copy_ec;
-            copy_sqlite_file(
-                mm_to<memepp::native_string>(copy_to.first),
-                mm_to<memepp::native_string>(copy_to.second),
-                copy_ec);
-        }
-
-        if (db_status == dbfile_status_t::wait_for_remove) {
-            // Only the last handle of the node performs the deferred removal,
-            // and only one removal path may run for this node.
-            if (remaining_hdls == 0
-                && (!data->close_state_ || data->close_state_->claim_removal()))
-            {
-                remove_sqlite_file(mm_to<memepp::native_string>(old_filepath), ec);
-                if (ec && data->close_state_)
-                    data->close_state_->release_removal_claim();
-            }
-        }
-        else if (db_status == dbfile_status_t::wait_for_move) {
-            rename_sqlite_file(
-                mm_to<memepp::native_string>(old_filepath),
-                mm_to<memepp::native_string>(new_filepath), ec);
-        }
-        return;
-    }
-    
-    auto new_filepath = seq->filepath(data->index_id_, data->node_id_);
-
-    // A handle remembers the concrete node instance it was opened for. If that
-    // instance is waiting for its open handles to close, the last handle to
-    // close performs the deferred move here.
-    auto closing_node = std::static_pointer_cast<__node_info>(data->node_info_.lock());
-    if (!closing_node) {
-        // The node this handle was opened for has been detached from the
-        // sequence (for example by a directory switch). Finish closing on the
-        // handle's own lifetime; the cache may already hold a different node
-        // for the same ids in another directory.
-        return;
-    }
-    if (closing_node->db_file_status__st() == dbfile_status_t::wait_for_move)
-    {
-        {
-            std::lock_guard<std::mutex> node_lock(closing_node->mtx_);
-            if (closing_node->has_hdl_ref__st())
-                return;   // another handle for this node is still open
-        }
-
-        auto new_dir = seq->dir_path();
-        memepp::string old_filepath;
-        std::vector<std::tuple<mgu_timestamp_t, memepp::string>> copy_to_list;
-        {
-            std::lock_guard<std::mutex> node_lock(closing_node->mtx_);
-            old_filepath = closing_node->filepath__st();
-            copy_to_list.swap(closing_node->copy_to_list_);
-        }
-
-        std::error_code ec;
-        for (auto& copy_to : copy_to_list)
-        {
-            copy_sqlite_file(
-                mm_to<memepp::native_string>(old_filepath),
-                mm_to<memepp::native_string>(std::get<1>(copy_to)),
-                ec);
-            if (ec)
-            {
+            copy_locked(src, dst->path, copy_ec);
+            if (!copy_ec)
+                dst->remove_marker = true;
+            if (copy_ec && seq)
                 seq->log(level_t::error, mm_view(fmt::format(
-                    "on_close_hdl; copy failed; from='{}', to='{}', error='{}'",
-                    old_filepath, std::get<1>(copy_to), ec.message())));
-            }
-        }
-
-        ec.clear();
-        rename_sqlite_file(
-            mm_to<memepp::native_string>(old_filepath),
-            mm_to<memepp::native_string>(new_filepath), ec);
-        if (ec)
-        {
-            seq->log(level_t::error, mm_view(fmt::format(
-                "on_close_hdl; deferred move failed; from='{}', to='{}', error='{}'",
-                old_filepath, new_filepath, ec.message())));
-            return;   // stay busy: do not let a reopen create a new database
-        }
-
-        {
-            std::lock_guard<std::mutex> node_lock(closing_node->mtx_);
-            closing_node->dir_path_ = new_dir;
-            closing_node->dbfile_status_ = dbfile_status_t::ok;
-            closing_node->hdl_status_ = hdl_status_t::ok;
-            closing_node->last_access_ts_ = mgu_timestamp_get();
-        }
-        return;
-    }
-
-    std::unique_lock<std::mutex> locker(seq->mtx_);
-    auto iit = seq->index_infos_.find(data->index_id_);
-    if (iit == seq->index_infos_.end()) {
-        return;
-    }
-
-    auto index_info = iit->second;
-    locker.unlock();
-
-    std::unique_lock<std::mutex> index_locker(index_info->mtx_);
-
-    __node_info_sptr node_info;
-    auto nit = index_info->nodes_.find(data->node_id_);
-    if (nit != index_info->nodes_.end()) {
-        node_info = nit->second;
-    }
-
-    index_locker.unlock();
-
-    if (node_info && node_info != closing_node)
-        return;   // cache entry is a different node instance from another directory
-
-    std::error_code ecode;
-    // move operation
-    if (!node_info) {
-        
-        std::vector<__node_info_sptr> old_nodes;
-        locker.lock();
-        for (auto it = seq->old_nodes_.begin(); it != seq->old_nodes_.end(); )
-        {
-            // correct logic - find node where BOTH index_id AND node_id match
-            if ((*it)->index_id__st() == data->index_id_ && (*it)->node_id__st() == data->node_id_)
-            {
-                // Found matching node
-                old_nodes.push_back(*it);
-                it = seq->old_nodes_.erase(it);
-                continue;
-            }
-            ++it;  // Only increment if not found
-        }
-        locker.unlock();
-
-        if (old_nodes.empty()) {
-            return;
-        }
-
-        std::sort(old_nodes.begin(), old_nodes.end(), [](const __node_info_sptr& _lhs, const __node_info_sptr& _rhs) 
-        {
-            return _lhs->last_access_ts__st() < _rhs->last_access_ts__st();
-        });
-        
-        for (auto& node : old_nodes) 
-        {
-            std::unique_lock<std::mutex> oldnode_locker(node->mtx_);
-            auto filepath = node->filepath__st();
-            auto copy_to_list = node->copy_to_list_;
-            oldnode_locker.unlock();
-            auto old_filepath = mm_to<memepp::native_string>(filepath);
-            if (!ghc::filesystem::is_regular_file(old_filepath, ecode))
-            {
-                continue;
-            }
-            if (ecode) {
-                continue;
-            }
-
-            for (auto& copy_to : copy_to_list)
-            {
-                copy_sqlite_file(
-                    old_filepath,
-                    mm_to<memepp::native_string>(std::get<1>(copy_to)),
-                    ecode);
-                if (ecode) {
-                    seq->log(level_t::error, mm_view(fmt::format(
-                        "on_close_hdl; copy failed; to='{}', error='{}'",
-                        std::get<1>(copy_to), ecode.message())));
-                    continue;
-                }
-            }
-            
-            rename_sqlite_file(old_filepath, mm_to<memepp::native_string>(new_filepath), ecode);
-            if (ecode) {
-                seq->log(level_t::error, mm_view(fmt::format(
-                    "on_close_hdl; rename failed; to='{}', error='{}'",
-                    new_filepath, ecode.message())));
-            }
-            // Just copy it once
-            return;
-        }
-        return;
-    }
-
-    std::unique_lock<std::mutex> node_locker(node_info->mtx_);
-    auto old_filepath = node_info->filepath__st();
-    bool has_hdl = node_info->has_hdl_ref__st();
-    if (data->is_readonly_) {
-        node_info->s_ro_hdl_.reset();
-    }
-    else {
-        node_info->s_rw_hdl_.reset();
-    }
-    bool db_remove = (node_info->db_file_status__st() == dbfile_status_t::wait_for_remove);
-    std::vector<std::tuple<mgu_timestamp_t, memepp::string>> copy_to_list;
-    if (!has_hdl)
-        copy_to_list.swap(node_info->copy_to_list_);
-    node_locker.unlock();
-
-    // copy operation
-    if (!has_hdl && copy_to_list.size())
-    {
-        for (auto& copy_to : copy_to_list)
-        {
-            copy_sqlite_file(
-                mm_to<memepp::native_string>(old_filepath),
-                mm_to<memepp::native_string>(std::get<1>(copy_to)),
-                ecode);
-            if (ecode) {
-                seq->log(level_t::error, mm_view(fmt::format(
-                    "on_close_hdl; copy failed; from='{}', to='{}', error='{}'",
-                    old_filepath, std::get<1>(copy_to), ecode.message())));
-                continue;
-            }
-        }
-        
-        if (!db_remove) {
-            node_locker.lock();
-            node_info->hdl_status_ = hdl_status_t::ok;
-            node_locker.unlock();
+                    "deferred copy failed from '{}' to '{}': {}", source, dst->path.string(), copy_ec.message())));
+            if (!ec)
+                ec = copy_ec;
         }
     }
 
-    // remove operation
-    if (!has_hdl && db_remove)
-    {
-        if (!data->close_state_ || data->close_state_->claim_removal())
-        {
-            seq->log(level_t::trace, mm_view(
-                fmt::format("on_close_hdl; remove file operations; file_path='{}'", old_filepath)));
-            remove_sqlite_file(mm_to<memepp::native_string>(old_filepath), ecode);
-            if (ecode) {
-                seq->log(level_t::error, mm_view(fmt::format(
-                    "on_close_hdl; remove failed; path='{}', error='{}'",
-                    old_filepath, ecode.message())));
-                if (data->close_state_)
-                    data->close_state_->release_removal_claim();
-            }
+    // A failed move still owns the source. Keep the node busy until the
+    // caller retries the same destination. Never open a new, empty database.
+    bool retry = ec && action == dbfile_status_t::wait_for_move;
+    bool retire = !ec && action != dbfile_status_t::ok;
+    if (ec && seq && action != dbfile_status_t::ok)
+        seq->log(level_t::error, mm_view(fmt::format("deferred {} failed for '{}': {}",
+            retry ? "move" : "removal", source, ec.message())));
+    if (retire && node)
+        forget_node(node);
+    std::unique_lock<std::mutex> node_lock;
+    if (node)
+        node_lock = std::unique_lock<std::mutex>(node->mtx_);
+    lock.lock();
+    state->running_ = false;
+    if (!retry) {
+        state->pending_status_ = dbfile_status_t::ok;
+        state->pending_filepath_ = memepp::string{};
+        state->move_to_.reset();
+        state->pending_source_.reset();
+        if (node && !retire) {
+            node->dbfile_status_ = dbfile_status_t::ok;
+            node->hdl_status_ = hdl_status_t::ok;
         }
     }
-
-    if (has_hdl) {
-        return;
-    }
-
-    if (db_remove) {
-        index_locker.lock();
-        index_info->nodes_.erase(data->node_id_);
-        index_locker.unlock();
-    }
-
+    return ec;
 }
 
 inline void sqlite3_sequence::on_preclose_hdl(sqlite3_hdl* _hdl, const std::shared_ptr<void>& _userdata)
@@ -2708,7 +2072,27 @@ inline void sqlite3_sequence::sync_dir(const ghc::filesystem::path& _dir)
 inline void sqlite3_sequence::copy_sqlite_file(
     const ghc::filesystem::path& _from, const ghc::filesystem::path& _to, std::error_code& _ec)
 {
-    _ec.clear();
+    file_lease source;
+    transfer_target destination;
+    _ec = source.acquire(_from);
+    if (!_ec)
+        _ec = check_interrupted(_from);
+    if (!_ec)
+        _ec = destination.reserve(_from, _to, false);
+    if (!_ec)
+        copy_locked(_from, _to, _ec);
+    if (!_ec)
+        destination.remove_marker = true;
+}
+
+inline void sqlite3_sequence::copy_locked(
+    const ghc::filesystem::path& _from, const ghc::filesystem::path& _to, std::error_code& _ec)
+{
+    _ec = check_source(_from);
+    if (!_ec)
+        _ec = check_destination(_to);
+    if (_ec)
+        return;
 
     auto wal_from = _from;
     auto wal_to   = _to;
@@ -2796,7 +2180,31 @@ inline void sqlite3_sequence::rename_sqlite_file(
     const ghc::filesystem::path& _from, const ghc::filesystem::path& _to,
     overwrite_policy_t _policy, std::error_code& _ec)
 {
-    _ec.clear();
+    file_lease source;
+    _ec = source.acquire(_from);
+    if (!_ec)
+        _ec = check_interrupted(_from);
+    if (_ec)
+        return;
+    transfer_target destination;
+    _ec = destination.reserve(_from, _to, true, _policy == overwrite_policy_t::backup_and_replace);
+    if (!_ec)
+        rename_locked(_from, _to, _policy, _ec);
+    if (!_ec)
+        destination.remove_marker = true;
+}
+
+inline void sqlite3_sequence::rename_locked(
+    const ghc::filesystem::path& _from, const ghc::filesystem::path& _to,
+    overwrite_policy_t _policy, std::error_code& _ec)
+{
+    _ec = check_source(_from);
+    if (!_ec && _policy == overwrite_policy_t::reject_existing)
+        _ec = check_destination(_to);
+    if (!_ec && _policy == overwrite_policy_t::backup_and_replace)
+        _ec = check_source(_to);
+    if (_ec)
+        return;
 
     auto wal_from = _from;
     auto wal_to   = _to;
@@ -2856,9 +2264,11 @@ inline void sqlite3_sequence::rename_sqlite_file(
             }
             continue;
         }
-        if (_policy != overwrite_policy_t::backup_and_replace)
+        if (_policy != overwrite_policy_t::backup_and_replace ||
+            !ghc::filesystem::is_regular_file(ghc::filesystem::symlink_status(*dst, _ec)))
         {
-            _ec = std::make_error_code(std::errc::file_exists);
+            if (!_ec)
+                _ec = std::make_error_code(std::errc::file_exists);
             return;
         }
         auto backup = *dst;
@@ -2875,7 +2285,7 @@ inline void sqlite3_sequence::rename_sqlite_file(
             auto backup = *dst;
             backup += MMN_TEXT(".bak");
             std::error_code backup_exists_ec;
-            if (ghc::filesystem::exists(backup, backup_exists_ec))
+            if (ghc::filesystem::exists(backup, backup_exists_ec) || backup_exists_ec)
             {
                 _ec = backup_exists_ec ? backup_exists_ec
                                        : std::make_error_code(std::errc::file_exists);
@@ -2965,7 +2375,18 @@ inline void sqlite3_sequence::rename_sqlite_file(
 
 inline bool sqlite3_sequence::remove_sqlite_file(const ghc::filesystem::path& _path, std::error_code& _ec)
 {
-    _ec.clear();
+    file_lease source;
+    _ec = source.acquire(_path);
+    if (!_ec)
+        _ec = check_interrupted(_path);
+    return !_ec && remove_locked(_path, _ec);
+}
+
+inline bool sqlite3_sequence::remove_locked(const ghc::filesystem::path& _path, std::error_code& _ec)
+{
+    _ec = check_source(_path);
+    if (_ec)
+        return false;
 
     auto wal_path = _path;
     wal_path += MMN_TEXT("-wal");
@@ -2978,8 +2399,11 @@ inline bool sqlite3_sequence::remove_sqlite_file(const ghc::filesystem::path& _p
     bool quarantined = false;
     std::error_code exists_ec;
     if (ghc::filesystem::exists(wal_path, exists_ec) && !exists_ec) {
-        std::error_code ign;
-        ghc::filesystem::remove(quarantined_path, ign);
+        if (ghc::filesystem::exists(quarantined_path, _ec) || _ec) {
+            if (!_ec)
+                _ec = std::make_error_code(std::errc::file_exists);
+            return false;
+        }
         std::error_code rename_ec;
         ghc::filesystem::rename(wal_path, quarantined_path, rename_ec);
         if (rename_ec) {

@@ -20,6 +20,8 @@
 namespace outcome = OUTCOME_V2_NAMESPACE;
 
 #include <memory>
+#include <new>
+#include <cstring>
 
 namespace mmbkpp { namespace strg {
 
@@ -35,9 +37,11 @@ struct sqlite3_hdl
         , on_close_(_other.on_close_)
         , on_preclose_(_other.on_preclose_)
         , userdata_(std::move(_other.userdata_))
+        , owner_close_(std::move(_other.owner_close_))
     {
         _other.hdl_ = nullptr;
         _other.on_close_ = nullptr;
+        _other.owner_close_ = nullptr;
         _other.on_preclose_ = nullptr;
         _other.userdata_.reset();
     }
@@ -53,6 +57,7 @@ struct sqlite3_hdl
         std::swap(on_close_, _other.on_close_);
         std::swap(on_preclose_, _other.on_preclose_);
         userdata_.swap(_other.userdata_);
+        owner_close_.swap(_other.owner_close_);
         return *this;
     }
 
@@ -67,16 +72,16 @@ struct sqlite3_hdl
             }
         }
 
-        if (MEGO_SYMBOL__LIKELY(hdl_ != nullptr))
-            ::sqlite3_close(hdl_);
-
-        if (on_close_) {
-            try {
-                on_close_(userdata_);
-            }
-            catch (...) {
-            }
+        close_events events{std::move(owner_close_), on_close_, std::move(userdata_)};
+        if (hdl_ && ::sqlite3_close(hdl_) == SQLITE_BUSY) {
+            // The native files can outlive the wrapper. Hand callbacks to
+            // SQLite until its last statement, BLOB or backup finishes.
+            if (events.owner || events.user)
+                defer_close(hdl_, std::move(events));
+            ::sqlite3_close_v2(hdl_);
+            return;
         }
+        events.notify();
     }
 
     inline std::shared_ptr<void> userdata() const noexcept
@@ -131,6 +136,45 @@ struct sqlite3_hdl
         open_to_shared(const char* filename, int flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, int busy_timeout = 5000);
 
 private:
+    friend struct sqlite3_sequence;
+    // Keep sequence bookkeeping independent of the public callback/userdata.
+    struct close_events
+    {
+        std::function<void()> owner;
+        close_cb_t user;
+        std::shared_ptr<void> data;
+        void notify() noexcept
+        {
+            try { if (owner) owner(); } catch (...) {}
+            try { if (user) user(data); } catch (...) {}
+        }
+    };
+
+    static void defer_close(::sqlite3* db, close_events events) noexcept
+    {
+        // The bundled SQLite releases collations after closing the B-trees,
+        // even on a zombie connection. Only register this private collation
+        // on SQLITE_BUSY, just before close_v2, never during normal queries.
+        auto* pending = new (std::nothrow) close_events(std::move(events));
+        if (!pending)
+            return;
+        char name[64];
+        sqlite3_snprintf(sizeof(name), name, "mmbk_close_%p", static_cast<void*>(pending));
+        int rc = sqlite3_create_collation_v2(db, name, SQLITE_UTF8, pending,
+            [](void*, int n, const void* a, int m, const void* b) {
+                int cmp = std::memcmp(a, b, n < m ? n : m);
+                return cmp ? cmp : n - m;
+            },
+            [](void* p) {
+                std::unique_ptr<close_events> callbacks(static_cast<close_events*>(p));
+                callbacks->notify();
+            });
+        // SQLite does not own the argument on registration failure. Never
+        // run a file operation before the native connection is closed.
+        if (rc != SQLITE_OK)
+            delete pending;
+    }
+
     sqlite3_hdl(::sqlite3* _hdl) noexcept 
         : hdl_(_hdl) 
         , on_close_(nullptr)
@@ -171,6 +215,7 @@ private:
     close_cb_t on_close_;
     preclose_cb_t on_preclose_;
     std::shared_ptr<void> userdata_;
+    std::function<void()> owner_close_;
 };
 using sqlite3_hdl_uptr = std::unique_ptr<sqlite3_hdl>;
 using sqlite3_hdl_sptr = std::shared_ptr<sqlite3_hdl>;

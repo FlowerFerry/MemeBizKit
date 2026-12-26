@@ -96,6 +96,75 @@ fs::path with_suffix(const fs::path& _p, const char* _suffix)
 
 } // namespace
 
+TEST_CASE("sqlite3_sequence - a directory cannot be a database companion", "[sqlite3_sequence]")
+{
+    using sequence = mmbkpp::strg::sqlite3_sequence;
+    SeqTempDir tmp;
+    auto from = tmp.path / "source.db";
+    auto to = tmp.path / "dest.db";
+    auto wal = with_suffix(from, "-wal");
+    write_text(from, "main");
+    fs::create_directory(wal);
+    std::error_code ec;
+    SECTION("remove") { sequence::remove_sqlite_file(from, ec); }
+    SECTION("move") { sequence::rename_sqlite_file(from, to, ec); }
+    SECTION("copy") { sequence::copy_sqlite_file(from, to, ec); }
+    CHECK(ec);
+    CHECK(fs::is_directory(wal));
+    CHECK(read_text(from) == "main");
+    CHECK_FALSE(fs::exists(to));
+    CHECK_FALSE(fs::exists(with_suffix(to, "-wal")));
+}
+
+TEST_CASE("sqlite3_sequence - replacement preserves a destination directory", "[sqlite3_sequence]")
+{
+    using sequence = mmbkpp::strg::sqlite3_sequence;
+    SeqTempDir tmp;
+    auto from = tmp.path / "source.db";
+    auto to = tmp.path / "dest.db";
+    write_text(from, "main");
+    fs::create_directory(to);
+    std::error_code ec;
+    sequence::rename_sqlite_file(from, to, sequence::overwrite_policy_t::backup_and_replace, ec);
+    REQUIRE(ec);
+    REQUIRE(fs::is_directory(to));
+    REQUIRE(read_text(from) == "main");
+}
+
+TEST_CASE("sqlite3_sequence - copy refuses orphaned destination companions", "[sqlite3_sequence]")
+{
+    SeqTempDir tmp;
+    auto from = tmp.path / "source.db";
+    auto to = tmp.path / "copy.db";
+    write_text(from, "main");
+    for (auto suffix : {"-wal", "-shm"}) {
+        auto companion = with_suffix(to, suffix);
+        write_text(companion, "existing");
+        std::error_code ec;
+        mmbkpp::strg::sqlite3_sequence::copy_sqlite_file(from, to, ec);
+        REQUIRE(ec == std::errc::file_exists);
+        REQUIRE_FALSE(fs::exists(to));
+        REQUIRE(read_text(companion) == "existing");
+        REQUIRE(fs::remove(companion));
+    }
+}
+
+TEST_CASE("sqlite3_sequence - removal preserves an earlier quarantined WAL", "[sqlite3_sequence]")
+{
+    SeqTempDir tmp;
+    auto db = tmp.path / "db.sqlite";
+    write_db_set(db);
+    auto prior = with_suffix(db, "-wal.removing");
+    write_text(prior, "prior");
+    std::error_code ec;
+    REQUIRE_FALSE(mmbkpp::strg::sqlite3_sequence::remove_sqlite_file(db, ec));
+    REQUIRE(ec == std::errc::file_exists);
+    REQUIRE(read_text(prior) == "prior");
+    REQUIRE(read_text(db) == "main");
+    REQUIRE(read_text(with_suffix(db, "-wal")) == "wal");
+    REQUIRE(read_text(with_suffix(db, "-shm")) == "shm");
+}
+
 TEST_CASE("sqlite3_sequence - copy takes the whole file set", "[sqlite3_sequence]")
 {
     SeqTempDir tmp;
@@ -1047,8 +1116,7 @@ TEST_CASE("sqlite3_sequence - R07 deferred delete survives a concurrent non-crea
         REQUIRE(fs::exists(db));
 
         // Race the release of the last business handle against non-creating
-        // opens, which take the wait_for_remove -> try_remove path while the
-        // closing handle is still inside sqlite3_close().
+        // opens. Only the last close may finish the pending removal.
         std::atomic<bool> go{ false };
         std::thread releaser([&] {
             while (!go.load())
