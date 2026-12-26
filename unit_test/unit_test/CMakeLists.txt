@@ -109,6 +109,10 @@ else()
         quickcpplib
         GIT_REPOSITORY https://${MMBK_GIT_HOST}/${MMBK_QUICKCPPLIB_REPO}
         GIT_TAG        ${MMBK_QUICKCPPLIB_TAG}
+        # C++17 uses span-lite. The documentation and pcpp toolchain are
+        # unnecessary for header-only use and must not be fetched by CI.
+        GIT_SUBMODULES include/quickcpplib/span-lite
+        GIT_SUBMODULES_RECURSE FALSE
         GIT_PROGRESS   TRUE
     )
     FetchContent_GetProperties(quickcpplib)
