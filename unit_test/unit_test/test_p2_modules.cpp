@@ -925,6 +925,86 @@ TEST_CASE("lmdb_based_id_mapper - explicit insert keeps the mapping stable", "[l
     REQUIRE(count_table_entries(dir, "numstr") == 1);
 }
 
+// Only use these helpers after the mapper has closed both environments.
+static mmbkpp::app::lmdb_env open_mapper_table(const fs::path& dir, const char* table, unsigned flags)
+{
+    const auto path = (dir / "id_mapp" / (std::string(table) + ".db")).string();
+    MDB_env* raw = nullptr;
+    REQUIRE(mdb_env_create(&raw) == 0);
+    mmbkpp::app::lmdb_env env(raw);
+    REQUIRE(mdb_env_set_mapsize(raw, 10485760) == 0);
+    REQUIRE(mdb_env_open(raw, path.c_str(), flags, 0664) == 0);
+    return env;
+}
+
+static size_t mapper_table_txnid(const fs::path& dir, const char* table)
+{
+    auto env = open_mapper_table(dir, table, MDB_RDONLY);
+    MDB_envinfo info{};
+    REQUIRE(mdb_env_info(env.native_handle(), &info) == 0);
+    return info.me_last_txnid;
+}
+
+static void clear_mapper_table(const fs::path& dir, const char* table)
+{
+    auto env = open_mapper_table(dir, table, MDB_WRITEMAP);
+    auto err = env.do_write([](MDB_env*, MDB_txn* txn, MDB_dbi dbi) {
+        REQUIRE(mdb_drop(txn, dbi, 0) == 0);
+        return mgpp::err::make_ok();
+    });
+    REQUIRE(err.ok());
+}
+
+TEST_CASE("lmdb_based_id_mapper - explicit registration writes only missing directions",
+          "[lmdb_based_id_mapper][lmdb_explicit]")
+{
+    const auto dir = make_temp_dir("explicit_txn");
+    temp_dir_guard dir_guard{ dir };
+    const auto path = dir.string();
+    using mapper_t = mmbkpp::app::lmdb_based_id_mapper<uint32_t>;
+    const memepp::string_view name{ "dev\0B", 5 };
+    const memepp::buffer_view key{ name };
+    {
+        mapper_t mapper;
+        mapper.set_dir_path(path.c_str());
+        REQUIRE(mapper.insert_id(key, 7).ok());
+    }
+
+    bool missing_forward = false, missing_reverse = false;
+    SECTION("complete pair") {}
+    SECTION("missing forward") {
+        clear_mapper_table(dir, "strnum");
+        missing_forward = true;
+    }
+    SECTION("missing reverse") {
+        clear_mapper_table(dir, "numstr");
+        missing_reverse = true;
+    }
+
+    const auto forward = mapper_table_txnid(dir, "strnum");
+    const auto reverse = mapper_table_txnid(dir, "numstr");
+    {
+        mapper_t mapper;
+        mapper.set_dir_path(path.c_str());
+        for (int i = 0; i < 8; ++i)
+            REQUIRE(mapper.insert_id(key, 7).ok());
+        // A shared prefix up to a NUL byte is not a matching reverse value.
+        const memepp::buffer_view other{ memepp::string_view{ "dev\0C", 5 } };
+        REQUIRE(mapper.insert_id(other, 7).code() == MGEC__EXIST);
+    }
+    REQUIRE(mapper_table_txnid(dir, "strnum") == forward + missing_forward);
+    REQUIRE(mapper_table_txnid(dir, "numstr") == reverse + missing_reverse);
+
+    mapper_t reopened;
+    reopened.set_dir_path(path.c_str());
+    auto [num, e1] = reopened.get_id(key);
+    REQUIRE(e1.ok());
+    REQUIRE(num == 7);
+    auto [str, e2] = reopened.get_id(uint32_t(7));
+    REQUIRE(e2.ok());
+    REQUIRE(str == name);
+}
+
 TEST_CASE("lmdb_based_id_mapper - repeat insert does not consume nums", "[lmdb_based_id_mapper]")
 {
     auto dir = make_temp_dir("dup_budget");
@@ -1136,6 +1216,44 @@ TEST_CASE("lmdb_based_id_mapper - signed counter exhaustion", "[lmdb_based_id_ma
 }
 
 #ifdef MMBKPP_LMDB_TEST_FAULTS
+TEST_CASE("lmdb_based_id_mapper - explicit rollback preserves a pre-existing forward mapping",
+          "[lmdb_based_id_mapper][lmdb_explicit]")
+{
+    const auto dir = make_temp_dir("explicit_rollback");
+    temp_dir_guard dir_guard{ dir };
+    const auto path = dir.string();
+    using mapper_t = mmbkpp::app::lmdb_based_id_mapper<uint32_t>;
+    bool existed = false;
+    SECTION("new registration") {}
+    SECTION("repairing a missing reverse mapping") {
+        {
+            mapper_t mapper;
+            mapper.set_dir_path(path.c_str());
+            REQUIRE(mapper.insert_id(id_bv("A"), 7).ok());
+        }
+        clear_mapper_table(dir, "numstr");
+        existed = true;
+    }
+
+    {
+        mapper_t mapper;
+        mapper.set_dir_path(path.c_str());
+        mapper_t::s_numstr_commit_fail = MDB_MAP_FULL;
+        auto err = mapper.insert_id(id_bv("A"), 7);
+        mapper_t::s_numstr_commit_fail = 0;
+        REQUIRE_FALSE(err.ok());
+    }
+
+    mapper_t reopened;
+    reopened.set_dir_path(path.c_str());
+    auto [num, e1] = reopened.get_id(id_bv("A"));
+    REQUIRE(e1.ok() == existed);
+    if (existed)
+        REQUIRE(num == 7);
+    REQUIRE_FALSE(std::get<1>(reopened.get_id(uint32_t(7))).ok());
+    REQUIRE(reopened.insert_id(id_bv("A"), 7).ok());
+}
+
 TEST_CASE("lmdb_based_id_mapper - numstr commit failure rolls back strnum", "[lmdb_based_id_mapper]")
 {
     auto dir = make_temp_dir("rollback");

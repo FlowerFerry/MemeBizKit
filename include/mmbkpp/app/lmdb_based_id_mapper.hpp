@@ -81,6 +81,17 @@ private:
     std::tuple<lmdb_env_ptr, mgpp::err> __get_numstr_env() const;
     mgpp::err __open_envs() const;
 
+    static int commit_numstr(::MDB_txn* txn)
+    {
+#ifdef MMBKPP_LMDB_TEST_FAULTS
+        if (s_numstr_commit_fail != 0) {
+            ::mdb_txn_abort(txn);
+            return s_numstr_commit_fail;
+        }
+#endif
+        return ::mdb_txn_commit(txn);
+    }
+
     //! Decodes the little-endian num stored on the num side of both tables.
     //! Shorter values are zero extended, longer ones keep their low bytes.
     static num_t __decode_num(const void* _data, size_t _size) noexcept
@@ -240,10 +251,11 @@ inline mgpp::err lmdb_based_id_mapper<_NumTy>::insert_id(const memepp::buffer_vi
     ::MDB_val strnum_key = { static_cast<size_t>(_str_id.size()), (void*)_str_id.data() };
     ::MDB_val strnum_val = { sizeof(_num_id), key_buf };
 
+    bool strnum_inserted = false;
     ::MDB_txn* strnum_txn = nullptr;
     ::MDB_dbi  strnum_dbi = 0;
     err = strnum_env->do_write_begin(strnum_txn, strnum_dbi,
-        [&strnum_key, &strnum_val, &_num_id](::MDB_env* _env, ::MDB_txn* _txn, ::MDB_dbi _dbi) -> mgpp::err 
+        [&strnum_key, &strnum_val, &_num_id, &strnum_inserted](::MDB_env* _env, ::MDB_txn* _txn, ::MDB_dbi _dbi) -> mgpp::err
         {
             // The string may already be mapped. Storing the same pair again is a
             // no-op; storing a different num would leave numstr[old] behind, so
@@ -267,6 +279,7 @@ inline mgpp::err lmdb_based_id_mapper<_NumTy>::insert_id(const memepp::buffer_vi
                 return mgpp::err{ MGEC__ERR, 
                     "failed to put lmdb value for lmdb_based_id_mapper" };
             }
+            strnum_inserted = true;
             return mgpp::err::make_ok();
         });
     auto strnum_dbi_cleanup = megopp::util::scope_cleanup__create([&]() {
@@ -295,13 +308,17 @@ inline mgpp::err lmdb_based_id_mapper<_NumTy>::insert_id(const memepp::buffer_vi
             // over: the strnum record of that string would point at this num.
             ::MDB_val old_val = { 0, nullptr };
             int ec = ::mdb_get(_txn, _dbi, &numstr_key, &old_val);
-            if (ec == 0
-                && (old_val.mv_size != numstr_val.mv_size
-                    || ::memcmp(old_val.mv_data, numstr_val.mv_data, numstr_val.mv_size) != 0)) {
-                return mgpp::err{ MGEC__EXIST, 
+            if (ec == 0) {
+                // Even a same-value put dirties LMDB pages. Only fill a
+                // missing reverse mapping, keeping both write locks as usual.
+                if (old_val.mv_size == numstr_val.mv_size
+                    && ::memcmp(old_val.mv_data, numstr_val.mv_data, numstr_val.mv_size) == 0) {
+                    return mgpp::err::make_ok();
+                }
+                return mgpp::err{ MGEC__EXIST,
                     "lmdb_based_id_mapper num already mapped to another string" };
             }
-            if (MEGO_SYMBOL__UNLIKELY(ec != 0 && ec != MDB_NOTFOUND)) {
+            if (MEGO_SYMBOL__UNLIKELY(ec != MDB_NOTFOUND)) {
                 return mgpp::err{ MGEC__ERR, 
                     "failed to get lmdb value for lmdb_based_id_mapper" };
             }
@@ -337,23 +354,24 @@ inline mgpp::err lmdb_based_id_mapper<_NumTy>::insert_id(const memepp::buffer_vi
     strnum_txn_cleanup.cancel();
     strnum_dbi_cleanup.early_exec();
 
-    ec = ::mdb_txn_commit(numstr_txn);
+    ec = commit_numstr(numstr_txn);
     if (MEGO_SYMBOL__UNLIKELY(ec != 0)) {
         numstr_txn = nullptr; // commit failure already aborted/finished the txn
-        // remove strnum record
-        auto rollback_err = strnum_env->do_write(
-            [&strnum_env, &strnum_key](::MDB_env* _env, ::MDB_txn* _txn, ::MDB_dbi _dbi) -> mgpp::err 
-            {
-                int ec = ::mdb_del(_txn, _dbi, &strnum_key, nullptr);
-                if (MEGO_SYMBOL__UNLIKELY(ec != 0)) {
-                    return mgpp::err{ MGEC__ERR, 
-                        "failed to del lmdb value for lmdb_based_id_mapper" };
-                }
-                return mgpp::err::make_ok();
-            });
-        if (MEGO_SYMBOL__UNLIKELY(!!rollback_err)) {
-            return mgpp::err{ MGEC__ERR, 
-                "failed to commit numstr txn and roll back strnum for lmdb_based_id_mapper" };
+        // A failed repair of numstr must not erase a pre-existing strnum.
+        if (strnum_inserted) {
+            auto rollback_err = strnum_env->do_write(
+                [&strnum_key](::MDB_env*, ::MDB_txn* _txn, ::MDB_dbi _dbi) -> mgpp::err
+                {
+                    if (::mdb_del(_txn, _dbi, &strnum_key, nullptr) != 0) {
+                        return mgpp::err{ MGEC__ERR,
+                            "failed to del lmdb value for lmdb_based_id_mapper" };
+                    }
+                    return mgpp::err::make_ok();
+                });
+            if (MEGO_SYMBOL__UNLIKELY(!!rollback_err)) {
+                return mgpp::err{ MGEC__ERR,
+                    "failed to commit numstr txn and roll back strnum for lmdb_based_id_mapper" };
+            }
         }
 
         return mgpp::err{ MGEC__ERR, 
@@ -561,17 +579,7 @@ inline std::tuple<typename lmdb_based_id_mapper<_NumTy>::num_t, mgpp::err>
     strnum_dbi_cleanup.early_exec();
     strnum_txn_cleanup.cancel();
 
-#ifdef MMBKPP_LMDB_TEST_FAULTS
-    if (s_numstr_commit_fail != 0) {
-        ::mdb_txn_abort(numstr_txn);
-        numstr_txn = nullptr;
-        ec = s_numstr_commit_fail;
-    }
-    else
-#endif
-    {
-        ec = ::mdb_txn_commit(numstr_txn);
-    }
+    ec = commit_numstr(numstr_txn);
     if (MEGO_SYMBOL__UNLIKELY(ec != 0)) {
         numstr_txn = nullptr; // commit failure already aborted/finished the txn
         // remove strnum record

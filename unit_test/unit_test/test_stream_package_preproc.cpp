@@ -6,6 +6,7 @@
 #include <vector>
 #include <string>
 #include <cstring>
+#include <utility>
 
 namespace {
 
@@ -24,6 +25,7 @@ struct TestCtx
     bool   chksum_fail   = false;
     bool   recv_fail     = false;
     size_t forced_len    = 0; // if > 0 use this length instead of first byte
+    memepp::buffer_view* input_to_reset = nullptr;
 };
 
 // calc_len: length is taken from the first byte of `curr`
@@ -1330,4 +1332,241 @@ TEST_CASE("package_preproc - R20: recv_curr_cache_ completion propagates recv_cb
 
     REQUIRE(!ctx.received.empty());
     REQUIRE(ctx.received.back() == "AB5678");
+}
+
+TEST_CASE("package_preproc - partially drained burst accepts a larger tail and delivers one frame per call",
+          "[package_preproc][pending]")
+{
+    constexpr size_t frame_size = 128;
+    constexpr size_t count = 1024;
+    constexpr size_t split = 256 * frame_size + 17;
+    TestCtx ctx;
+    ctx.forced_len = frame_size;
+    auto pp = make_pp(ctx);
+
+    std::string bytes;
+    for (size_t i = 0; i < count; ++i) {
+        bytes += std::to_string(i);
+        bytes.resize((i + 1) * frame_size, '\0');
+    }
+
+    for (size_t i = 0; i < count; ++i) {
+        if (i == 0) {
+            REQUIRE(pp.raw_input(bv(bytes.data(), split), k_now).ok());
+        } else if (i == 128) {
+            // Both complete frames and the first 17 bytes of a frame are still pending.
+            REQUIRE(pp.raw_input(bv(bytes.data() + split, mmint_t(bytes.size() - split)), k_now).ok());
+        } else {
+            REQUIRE(pp.poll(k_now).ok());
+        }
+        REQUIRE(ctx.received.size() == i + 1);
+        REQUIRE(ctx.received.back() == bytes.substr(i * frame_size, frame_size));
+    }
+    REQUIRE(pp.poll(k_now).ok());
+    REQUIRE(ctx.received.size() == count);
+    REQUIRE(pp.dropped_bytes() == 0);
+}
+
+TEST_CASE("package_preproc - pending length errors retry and rejected frames consume only their own bytes",
+          "[package_preproc][pending]")
+{
+    TestCtx ctx;
+    ctx.forced_len = 6;
+    auto pp = make_pp(ctx);
+    pp.set_head_match(bv("AB", 2));
+    const char batch[] = "AB0001AB0002??AB0003AB0004AB0005AB0006";
+    REQUIRE(pp.raw_input(bv(batch, sizeof(batch) - 1), k_now).ok());
+    REQUIRE(pp.poll(k_now).ok());
+
+    ctx.calc_len_fail = true;
+    REQUIRE(pp.poll(k_now).code() == MGEC__ERR);
+    REQUIRE(pp.dropped_bytes() == 2);
+    ctx.calc_len_fail = false;
+    REQUIRE(pp.poll(k_now).ok());
+    REQUIRE(ctx.received.size() == 3);
+    REQUIRE(ctx.received.back() == "AB0003");
+
+    ctx.chksum_fail = true;
+    REQUIRE(pp.poll(k_now).code() == MGEC__ERR);
+    ctx.chksum_fail = false;
+    ctx.recv_fail = true;
+    REQUIRE(pp.poll(k_now).code() == MGEC__ERR);
+    ctx.recv_fail = false;
+    REQUIRE(pp.poll(k_now).ok());
+    REQUIRE(pp.poll(k_now).ok());
+    const std::vector<std::string> expected{"AB0001", "AB0002", "AB0003", "AB0006"};
+    REQUIRE(ctx.received == expected);
+    REQUIRE(pp.dropped_bytes() == 2);
+}
+
+TEST_CASE("package_preproc - split pending head survives a poll and clear discards only the unread tail",
+          "[package_preproc][pending]")
+{
+    TestCtx ctx;
+    ctx.forced_len = 6;
+    auto pp = make_pp(ctx);
+    pp.set_head_match(bv("AB", 2));
+    REQUIRE(pp.raw_input(bv("AB0001AB0002??A", 15), k_now).ok());
+    REQUIRE(pp.poll(k_now).ok());
+    REQUIRE(pp.poll(k_now).ok());
+    REQUIRE(ctx.received.size() == 2);
+    REQUIRE(pp.dropped_bytes() == 2);
+
+    REQUIRE(pp.raw_input(bv("B0003AB0004AB0005", 17), k_now).ok());
+    REQUIRE(ctx.received.size() == 3);
+    REQUIRE(pp.poll(k_now).ok());
+    REQUIRE(ctx.received.size() == 4);
+    pp.clear_recv_cache();
+    REQUIRE(pp.poll(k_now).ok());
+    REQUIRE(pp.raw_input(bv("AB0006AB0007", 12), k_now).ok());
+    REQUIRE(pp.poll(k_now).ok());
+    const std::vector<std::string> expected{"AB0001", "AB0002", "AB0003", "AB0004", "AB0006", "AB0007"};
+    REQUIRE(ctx.received == expected);
+    REQUIRE(pp.dropped_bytes() == 2);
+}
+
+TEST_CASE("package_preproc - callbacks can reset the input view or clear the cache during delivery",
+          "[package_preproc][pending]")
+{
+    TestCtx ctx;
+    ctx.forced_len = 6;
+    auto pp = make_pp(ctx);
+    const char batch[] = "AB0001AB0002AB0003AB0004AB0005AB0006";
+    REQUIRE(pp.raw_input(bv(batch, sizeof(batch) - 1), k_now).ok());
+    REQUIRE(pp.poll(k_now).ok());
+    REQUIRE(ctx.received.size() == 2);
+
+    auto input = bv("AB0007", 6);
+    std::vector<std::string> expected{"AB0001", "AB0002", "AB0003"};
+    SECTION("resetting the caller's view does not discard the bytes supplied at entry")
+    {
+        ctx.input_to_reset = &input;
+        pp.set_recv_cb([](const memepp::buffer_view& frame, mmbkpp::stream::package_preproc* self, void* ud) {
+            *static_cast<TestCtx*>(ud)->input_to_reset = memepp::buffer_view{};
+            return s_recv(frame, self, ud);
+        });
+        REQUIRE(pp.raw_input(input, k_now).ok());
+        REQUIRE(input.empty());
+        expected.insert(expected.end(), {"AB0004", "AB0005", "AB0006"});
+    }
+    SECTION("clearing the cache drops the old tail but not the concurrent input")
+    {
+        pp.set_recv_cb([](const memepp::buffer_view& frame, mmbkpp::stream::package_preproc* self, void* ud) {
+            auto err = s_recv(frame, self, ud);
+            self->clear_recv_cache();
+            return err;
+        });
+        REQUIRE(pp.raw_input(input, k_now).ok());
+    }
+    REQUIRE(ctx.received.size() == 3);
+    pp.set_recv_cb(&s_recv);
+    expected.push_back("AB0007");
+    for (size_t i = 3; i < expected.size(); ++i)
+        REQUIRE(pp.poll(k_now).ok());
+    REQUIRE(pp.poll(k_now).ok());
+    REQUIRE(ctx.received == expected);
+    REQUIRE(pp.dropped_bytes() == 0);
+}
+
+static void check_reuse_after_move(TestCtx& ctx, mmbkpp::stream::package_preproc& source)
+{
+    source.clear_recv_cache();
+    source.set_userdata(&ctx);
+    source.set_recv_cb(&s_recv);
+    source.set_calc_len_cb(&s_calc_len);
+    source.set_checksum_succ_cb(&s_chksum);
+    source.set_min_limit_package_size(2);
+    source.set_max_limit_package_size(6);
+    ctx.received.clear();
+    park_second_frame(ctx, source);
+    REQUIRE(source.poll(k_now).ok());
+    REQUIRE(ctx.received.size() == 2);
+    REQUIRE(ctx.received.back() == "AB5678");
+}
+
+TEST_CASE("package_preproc - copies and moves preserve the unread part of a burst",
+          "[package_preproc][pending]")
+{
+    TestCtx ctx;
+    ctx.forced_len = 32;
+    auto pp = make_pp(ctx);
+    const std::string batch = std::string(32, 'a') + std::string(32, 'b') + std::string(32, 'c')
+                            + std::string(32, 'd') + std::string(32, 'e');
+    REQUIRE(pp.raw_input(bv(batch.data(), mmint_t(batch.size())), k_now).ok());
+    REQUIRE(pp.poll(k_now).ok());
+    REQUIRE(pp.poll(k_now).ok());
+    REQUIRE(ctx.received.size() == 3);
+
+    auto copy = pp;
+    mmbkpp::stream::package_preproc assigned;
+    assigned = pp;
+    const std::vector<std::string> tail{std::string(32, 'd'), std::string(32, 'e')};
+    auto check_tail = [&](auto& parser) {
+        ctx.received.clear();
+        drain_polls(parser);
+        REQUIRE(ctx.received == tail);
+    };
+    check_tail(pp);
+    auto moved = std::move(copy);
+    pp = std::move(assigned);
+    check_tail(moved);
+    check_tail(pp);
+
+    // Reconfigure the moved-from parsers before using them with a smaller batch.
+    check_reuse_after_move(ctx, copy);
+    check_reuse_after_move(ctx, assigned);
+}
+
+TEST_CASE("package_preproc - moving a partially drained original preserves its position",
+          "[package_preproc][pending]")
+{
+    TestCtx ctx;
+    ctx.forced_len = 6;
+    auto source = make_pp(ctx);
+    const char batch[] = "AB0001AB0002AB0003AB0004AB0005AB0006AB0007";
+    REQUIRE(source.raw_input(bv(batch, sizeof(batch) - 1), k_now).ok());
+    drain_polls(source);
+    REQUIRE(ctx.received.size() == 4);
+    ctx.received.clear();
+
+    SECTION("move construction")
+    {
+        auto target = std::move(source);
+        drain_polls(target);
+        REQUIRE(target.poll(k_now).ok());
+    }
+    SECTION("move assignment replaces the target's existing pending frame")
+    {
+        TestCtx old_ctx;
+        auto target = make_pp(old_ctx);
+        park_second_frame(old_ctx, target);
+        target = std::move(source);
+        drain_polls(target);
+        REQUIRE(target.poll(k_now).ok());
+        REQUIRE(old_ctx.received.size() == 1);
+    }
+    const std::vector<std::string> expected{"AB0005", "AB0006", "AB0007"};
+    REQUIRE(ctx.received == expected);
+    check_reuse_after_move(ctx, source);
+}
+
+TEST_CASE("package_preproc - an owning input stays alive while the callback resets its last external view",
+          "[package_preproc][pending]")
+{
+    TestCtx ctx;
+    ctx.forced_len = 32;
+    auto pp = make_pp(ctx);
+    const auto batch = std::string(32, 'a') + std::string(32, 'b');
+    memepp::buffer_view input{memepp::buffer{
+        reinterpret_cast<const uint8_t*>(batch.data()), mmint_t(batch.size()), memepp::buffer_storage_t::large}};
+    ctx.input_to_reset = &input;
+    pp.set_recv_cb([](const memepp::buffer_view& frame, mmbkpp::stream::package_preproc* self, void* ud) {
+        *static_cast<TestCtx*>(ud)->input_to_reset = memepp::buffer_view{};
+        return s_recv(frame, self, ud);
+    });
+    REQUIRE(pp.raw_input(input, k_now).ok());
+    REQUIRE(input.empty());
+    REQUIRE(pp.poll(k_now).ok());
+    const std::vector<std::string> expected{std::string(32, 'a'), std::string(32, 'b')};
+    REQUIRE(ctx.received == expected);
 }

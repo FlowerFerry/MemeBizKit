@@ -3,6 +3,13 @@
 #define MMBKPP_STREAM_PACKAGE_PREPROC_HPP_INCLUDED
 
 #include <cstdint>
+#include <cstring>
+#include <limits>
+#include <utility>
+
+#include <meme/string_memory.h>
+#include <memepp/errc.hpp>
+#include <memepp/string_view.hpp>
 
 #include <megopp/err/err.h>
 #include <memepp/buffer.hpp>
@@ -29,7 +36,6 @@ namespace stream {
             chksum_succ_cb_(nullptr),
             min_limit_package_size_(0),
             max_limit_package_size_(SIZE_MAX),
-            head_matched_(false),
             dropped_bytes_(0)
         {
             recv_wait_timer_.set_interval(3000);
@@ -103,12 +109,12 @@ namespace stream {
 
         inline void clear_recv_cache() noexcept
         {
-            recv_wait_cache_.clear();
+            waiting_.clear();
             recv_curr_cache_.clear();
         }
 
         mmint_t   poll_check(mgu_timestamp_t _now) const;
-        //! Drains one pending frame from recv_wait_cache_. Returns the first
+        //! Drains one pending frame from waiting_. Returns the first
         //! error reported while parsing it (length, checksum or recv callback);
         //! a rejected frame is consumed, while buffered bytes that could not
         //! even be sized are kept for a retry or clear_recv_cache().
@@ -136,9 +142,191 @@ namespace stream {
         memepp::buffer head_match_;
         size_t min_limit_package_size_;
         size_t max_limit_package_size_;
-        memepp::variable_buffer recv_wait_cache_;
+        // Pending bytes must stay contiguous for the callbacks. Keep short
+        // tails inline. For a large tail, only reclaim the consumed prefix
+        // when the next append cannot fit at the end of the allocation.
+        class waiting_bytes
+        {
+            struct external {
+                uint8_t* data;
+                size_t capacity;
+                size_t end;
+            };
+            struct local {
+                uint8_t data[sizeof(external) - 1];
+                uint8_t size;
+            };
+            union storage {
+                local small;
+                external large;
+            } bytes_;
+
+            // Counts fit in a nonnegative mmint_t. A nonempty heap buffer
+            // can never start at the maximum representable byte count.
+            static constexpr size_t inline_tag = (std::numeric_limits<mmint_t>::max)();
+            size_t begin_ : std::numeric_limits<mmint_t>::digits;
+            bool is_local() const noexcept { return begin_ == inline_tag; }
+
+            static int error(int code)
+            {
+                memepp::set_errc(code);
+#if !MMOPT__EXCEPTION_DISABLED
+                memepp::throw_errc(code);
+#endif
+                return code;
+            }
+
+            // Match variable_buffer's growth and word rounding for normal
+            // appends. Assignment only needs the unread bytes. Split the
+            // calculation to avoid overflow, including on 32-bit platforms.
+            static size_t capacity_for(size_t old, size_t need, bool grow) noexcept
+            {
+                const auto expand = [](size_t n) {
+                    return (n / 1000) * 1667 + (n % 1000) * 1667 / 1000;
+                };
+                size_t capacity = need;
+                if (grow) {
+                    capacity = expand(old);
+                    if (capacity < need)
+                        capacity = expand(need);
+                    if (capacity > inline_tag)
+                        capacity = need;
+                }
+                return capacity | (sizeof(size_t) - 1);
+            }
+
+            void release() noexcept
+            {
+                if (!is_local()) {
+                    mmmem_free(bytes_.large.data);
+                    bytes_.small = {};
+                    begin_ = inline_tag;
+                }
+            }
+
+        public:
+            // Reuse the unused sign bit to preserve the per-parser footprint.
+            size_t head_matched : 1;
+
+            waiting_bytes() noexcept : bytes_{local{}}, begin_(inline_tag), head_matched(false) {}
+            ~waiting_bytes() { release(); }
+
+            waiting_bytes(const waiting_bytes& other) : waiting_bytes()
+            {
+                append(other.data(), other.size());
+                head_matched = other.head_matched;
+            }
+
+            waiting_bytes& operator=(const waiting_bytes& other)
+            {
+                if (this != &other) {
+                    release();
+                    clear();
+                    append(other.data(), other.size(), false);
+                    head_matched = other.head_matched;
+                }
+                return *this;
+            }
+
+            waiting_bytes(waiting_bytes&& other) noexcept : waiting_bytes()
+            {
+                *this = std::move(other);
+            }
+
+            waiting_bytes& operator=(waiting_bytes&& other) noexcept
+            {
+                std::swap(bytes_, other.bytes_);
+                const auto old_begin = begin_;
+                const auto old_match = head_matched;
+                begin_ = other.begin_;
+                head_matched = other.head_matched;
+                other.begin_ = old_begin;
+                other.head_matched = old_match;
+                return *this;
+            }
+
+            const uint8_t* data() const noexcept
+            {
+                return is_local() ? bytes_.small.data : bytes_.large.data + begin_;
+            }
+
+            mmint_t size() const noexcept
+            {
+                return is_local() ? bytes_.small.size : bytes_.large.end - begin_;
+            }
+
+            bool empty() const noexcept { return size() == 0; }
+
+            void clear() noexcept
+            {
+                if (is_local()) {
+                    bytes_.small.size = 0;
+                    bytes_.small.data[0] = 0;
+                } else {
+                    bytes_.large.end = begin_ = 0;
+                    bytes_.large.data[0] = 0;
+                }
+            }
+
+            void consume(mmint_t count) noexcept
+            {
+                // A callback may have cleared the cache during delivery.
+                if (count >= size()) {
+                    clear();
+                } else if (is_local()) {
+                    auto& s = bytes_.small;
+                    s.size -= static_cast<uint8_t>(count);
+                    std::memmove(s.data, s.data + count, s.size + 1);
+                } else {
+                    begin_ += count;
+                }
+            }
+
+            int append(const uint8_t* src, mmint_t count, bool grow = true)
+            {
+                memepp::set_errc(0);
+                const size_t used = size();
+                // A view's stored length can be narrower than mmint_t, e.g.
+                // on 32-bit targets. Do not present a truncated tail.
+                static const size_t view_limit = MemeString_maxByteSize(
+                    memepp::to_pointer(memepp::string_view{"", 0}.native_handle()));
+                if (count < 0 || size_t(count) > view_limit - used)
+                    return error(MGEC__2BIG);
+                const size_t need = used + count;
+                static const size_t local_capacity = memepp::variable_buffer{}.capacity();
+                if (is_local() && need <= local_capacity && need < sizeof(bytes_.small.data)) {
+                    std::memcpy(bytes_.small.data + used, src, count);
+                    bytes_.small.size = static_cast<uint8_t>(need);
+                    bytes_.small.data[need] = 0;
+                    return 0;
+                }
+
+                auto& b = bytes_.large;
+                if (!is_local() && size_t(count) > b.capacity - b.end) {
+                    std::memmove(b.data, data(), used + 1);
+                    begin_ = 0;
+                    b.end = used;
+                }
+                if (is_local() || need > b.capacity) {
+                    const auto capacity = capacity_for(is_local() ? local_capacity : b.capacity, need, grow);
+                    auto* block = static_cast<uint8_t*>(is_local()
+                        ? mmmem_malloc(capacity + 1) : mmmem_realloc(b.data, capacity + 1));
+                    if (!block)
+                        return error(MGEC__NOMEM);
+                    if (is_local())
+                        std::memcpy(block, bytes_.small.data, used);
+                    bytes_.large = {block, capacity, used};
+                    begin_ = 0;
+                }
+                std::memcpy(b.data + b.end, src, count);
+                b.end += count;
+                b.data[b.end] = 0;
+                return 0;
+            }
+        } waiting_;
+        static_assert(sizeof(waiting_bytes) <= sizeof(memepp::variable_buffer) + sizeof(size_t),
+            "pending storage must fit the original per-parser budget");
         memepp::variable_buffer recv_curr_cache_;
-        bool head_matched_;
         uint64_t dropped_bytes_;
     };
 
@@ -156,64 +344,31 @@ namespace stream {
 
         memepp::buffer_view pending = _buf;   // a view copy, not a data copy
 
-        // 1) Continue with the bytes that are still pending. The new bytes are
-        //    joined to them only when the pending data ends in a truncated head;
-        //    that is the single copy here, and only when a frame really does
-        //    straddle two calls.
-        if (!recv_wait_cache_.empty())
+        // 1) Expose only unread bytes. Keep the original input view alive
+        // across callbacks, even if the caller changes it during delivery.
+        while (!waiting_.empty())
         {
-            for (;;)
-            {
-                mmint_t offset = 0;
-                auto err = raw_input_part(recv_wait_cache_, _now, &offset);
+            mmint_t offset = 0;
+            auto err = raw_input_part({waiting_.data(), waiting_.size()}, _now, &offset);
 
-                if (err && err != mgpp::make_err_cond(MGEC__AGAIN, mgpp::get_genrc_err_cat()))
-                {
-                    // Bytes of the rejected frame that were already consumed
-                    // (checksum or recv callback error) are dropped here so
-                    // they are not validated and delivered again; a length
-                    // error leaves offset == 0 and keeps the pending bytes
-                    // until the caller retries or clear_recv_cache().
-                    if (offset > 0)
-                    {
-                        const mmint_t drop = (offset < recv_wait_cache_.size())
-                                           ? offset
-                                           : recv_wait_cache_.size();
-                        recv_wait_cache_.remove(0, drop);
-                    }
-                    return err;
-                }
+            // Includes discarded junk and rejected frames. A length error
+            // with no progress leaves the same bytes available for retry.
+            if (offset > 0)
+                waiting_.consume(offset);
 
-                if (err.ok())
-                {
-                    if (offset > 0)
-                        recv_wait_cache_.remove(0, offset);
-                    if (!pending.empty())
-                        recv_wait_cache_.append(pending.data(), pending.size());
-                    return 0;
-                }
+            if (err.ok())
+                return pending.empty() ? 0 : waiting_.append(pending.data(), pending.size());
+            if (err != mgpp::make_err_cond(MGEC__AGAIN, mgpp::get_genrc_err_cat()))
+                return err;
+            if (offset > 0)
+                continue;
 
-                // AGAIN: the leading `offset` bytes can never start a frame and
-                // were counted by raw_input_part; drop them and look again.
-                if (offset > 0)
-                {
-                    const mmint_t drop = (offset < recv_wait_cache_.size())
-                                       ? offset
-                                       : recv_wait_cache_.size();
-                    recv_wait_cache_.remove(0, drop);
-                    if (recv_wait_cache_.empty())
-                        break;               // parse the new bytes in place below
-                    continue;
-                }
-
-                // Truncated head at the end of the pending data: the rest of the
-                // frame is in the new bytes, so join them once and retry.
-                if (pending.empty())
-                    return 0;
-
-                recv_wait_cache_.append(pending.data(), pending.size());
-                pending = memepp::buffer_view{};
-            }
+            // Truncated head at the end of the pending data: join once.
+            if (pending.empty())
+                return 0;
+            if (auto ec = waiting_.append(pending.data(), pending.size()))
+                return ec;
+            pending = memepp::buffer_view{};
         }
 
         // 2) Nothing pending: parse the caller's buffer in place. Junk between
@@ -221,22 +376,26 @@ namespace stream {
         const mmint_t total = mmint_t(pending.size());
         for (mmint_t pos = 0; pos < total; )
         {
-            const memepp::buffer_view rest{ pending.data() + pos, total - pos };
+            const mmint_t remaining = total - pos;
 
             mmint_t offset = 0;
-            auto err = raw_input_part(rest, _now, &offset);
+            // Reuse a borrowed entry view on the common path. For owned
+            // inputs, preserve the borrowed view seen by the callbacks.
+            auto err = pos == 0 && pending.storage_type() == memepp::buffer_storage_t::view_unsafe
+                ? raw_input_part(pending, _now, &offset)
+                : raw_input_part({pending.data() + pos, remaining}, _now, &offset);
 
             if (err && err != mgpp::make_err_cond(MGEC__AGAIN, mgpp::get_genrc_err_cat()))
                 return err;
 
             if (err.ok())
             {
-                if (offset < rest.size())
-                    recv_wait_cache_.append(rest.data() + offset, rest.size() - offset);
+                if (offset < remaining)
+                    return waiting_.append(pending.data() + pos + offset, remaining - offset);
                 return 0;
             }
 
-            // AGAIN: the leading `offset` bytes of `rest` were consumed (moved
+            // AGAIN: the leading `offset` bytes of the input were consumed (moved
             // into the prefix or dropped and counted); skip them and re-parse
             // the tail without copying.
             if (offset > 0)
@@ -246,8 +405,7 @@ namespace stream {
             }
 
             // Truncated head at the tail: keep it for the next call.
-            recv_wait_cache_.append(rest.data(), rest.size());
-            return 0;
+            return waiting_.append(pending.data() + pos, remaining);
         }
         return 0;
     }
@@ -259,7 +417,7 @@ namespace stream {
         if (recv_curr_cache_.empty()) {
             if (_buf.size() < mmint_t(min_limit_package_size()))
             {
-                head_matched_ = false;
+                waiting_.head_matched = false;
                 recv_curr_cache_.append(_buf);
                 *_offset = _buf.size();
                 if (!recv_wait_timer_.is_start())
@@ -302,7 +460,7 @@ namespace stream {
                     *_offset = index;
                     return MGEC__AGAIN;
                 }
-                head_matched_ = true;
+                waiting_.head_matched = true;
             }
             
             mgpp::err err;
@@ -345,7 +503,7 @@ namespace stream {
             const mmint_t n_size = _buf.size();
             mmint_t consumed = 0;
 
-            if (!head_match_.empty() && !head_matched_)
+            if (!head_match_.empty() && !waiting_.head_matched)
             {
                 const mmint_t p_size = recv_curr_cache_.size();
                 const mmint_t h_size = head_match_.size();
@@ -438,7 +596,7 @@ namespace stream {
                     recv_curr_cache_.append(n_data + consumed, need);
                     consumed += need;
                 }
-                head_matched_ = true;
+                waiting_.head_matched = true;
             }
 
             const memepp::buffer_view wait{ n_data + consumed, n_size - consumed };
@@ -500,7 +658,7 @@ namespace stream {
         auto iv = 0;
         if (!iv)
             return 0;
-        if (!recv_wait_cache_.empty())
+        if (!waiting_.empty())
             return 0;
         return mmint_t(iv);
     }
@@ -508,7 +666,7 @@ namespace stream {
     inline mgpp::err package_preproc::poll(mgu_timestamp_t _now)
     {
         mgpp::err err;
-        if (!recv_wait_cache_.empty())
+        if (!waiting_.empty())
             err = raw_input({}, _now);
 
         recv_wait_timer_.timing(_now);
