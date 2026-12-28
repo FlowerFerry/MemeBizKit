@@ -1570,3 +1570,33 @@ TEST_CASE("package_preproc - an owning input stays alive while the callback rese
     const std::vector<std::string> expected{std::string(32, 'a'), std::string(32, 'b')};
     REQUIRE(ctx.received == expected);
 }
+
+TEST_CASE("package_preproc - fixed-depth appends preserve every frame across repeated compactions",
+          "[package_preproc][pending]")
+{
+    TestCtx ctx;
+    ctx.forced_len = 64;
+    auto pp = make_pp(ctx);
+    constexpr size_t depth = 256;
+    constexpr size_t frames = 2048;
+    std::string bytes;
+    for (size_t i = 0; i < frames; ++i) {
+        bytes += std::to_string(i);
+        bytes.resize((i + 1) * ctx.forced_len, '\0');
+    }
+    // The first call leaves a full queue. Every following input both
+    // delivers a pending frame and adds one new frame at the tail.
+    const auto initial = (depth + 1) * ctx.forced_len;
+    REQUIRE(pp.raw_input(bv(bytes.data(), mmint_t(initial)), k_now).ok());
+    for (size_t pos = initial; pos < bytes.size(); pos += ctx.forced_len) {
+        REQUIRE(pp.raw_input(bv(bytes.data() + pos, mmint_t(ctx.forced_len)), k_now).ok());
+        REQUIRE(ctx.received.size() == pos / ctx.forced_len - depth + 1);
+    }
+    for (size_t i = 0; i < depth; ++i)
+        REQUIRE(pp.poll(k_now).ok());
+    REQUIRE(pp.poll(k_now).ok());
+    REQUIRE(ctx.received.size() == frames);
+    REQUIRE(pp.dropped_bytes() == 0);
+    for (size_t i = 0; i < frames; ++i)
+        REQUIRE(ctx.received[i] == bytes.substr(i * ctx.forced_len, ctx.forced_len));
+}

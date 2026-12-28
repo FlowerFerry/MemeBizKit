@@ -143,8 +143,8 @@ namespace stream {
         size_t min_limit_package_size_;
         size_t max_limit_package_size_;
         // Pending bytes must stay contiguous for the callbacks. Keep short
-        // tails inline. For a large tail, only reclaim the consumed prefix
-        // when the next append cannot fit at the end of the allocation.
+        // tails inline. Reuse the consumed prefix before an append
+        // would touch a fresh block of otherwise unused capacity.
         class waiting_bytes
         {
             struct external {
@@ -286,38 +286,53 @@ namespace stream {
             {
                 memepp::set_errc(0);
                 const size_t used = size();
-                // A view's stored length can be narrower than mmint_t, e.g.
-                // on 32-bit targets. Do not present a truncated tail.
-                static const size_t view_limit = MemeString_maxByteSize(
-                    memepp::to_pointer(memepp::string_view{"", 0}.native_handle()));
-                if (count < 0 || size_t(count) > view_limit - used)
+                if (count < 0 || size_t(count) > inline_tag - used)
                     return error(MGEC__2BIG);
                 const size_t need = used + count;
-                static const size_t local_capacity = memepp::variable_buffer{}.capacity();
-                if (is_local() && need <= local_capacity && need < sizeof(bytes_.small.data)) {
+                const bool local = is_local();
+                const size_t capacity = local ? memepp::variable_buffer{}.capacity()
+                                              : bytes_.large.capacity;
+                if (local && need <= capacity && need < sizeof(bytes_.small.data)) {
                     std::memcpy(bytes_.small.data + used, src, count);
                     bytes_.small.size = static_cast<uint8_t>(need);
                     bytes_.small.data[need] = 0;
                     return 0;
                 }
 
-                auto& b = bytes_.large;
-                if (!is_local() && size_t(count) > b.capacity - b.end) {
-                    std::memmove(b.data, data(), used + 1);
-                    begin_ = 0;
-                    b.end = used;
-                }
-                if (is_local() || need > b.capacity) {
-                    const auto capacity = capacity_for(is_local() ? local_capacity : b.capacity, need, grow);
-                    auto* block = static_cast<uint8_t*>(is_local()
-                        ? mmmem_malloc(capacity + 1) : mmmem_realloc(b.data, capacity + 1));
+                if (local || need > capacity) {
+                    // Check the actual view limit on growth. Subsequent
+                    // appends within this capacity always fit a view.
+                    const size_t limit = MemeString_maxByteSize(
+                        memepp::to_pointer(memepp::string_view{"", 0}.native_handle()));
+                    if (need > limit)
+                        return error(MGEC__2BIG);
+                    const size_t target = capacity_for(capacity, need, grow);
+                    const size_t next = target < limit ? target : limit;
+                    auto* block = static_cast<uint8_t*>(local
+                        ? mmmem_malloc(next + 1) : mmmem_realloc(bytes_.large.data, next + 1));
                     if (!block)
                         return error(MGEC__NOMEM);
-                    if (is_local())
+                    if (local)
                         std::memcpy(block, bytes_.small.data, used);
-                    bytes_.large = {block, capacity, used};
+                    else if (begin_)
+                        std::memmove(block, block + begin_, used);
+                    bytes_.large = {block, next, used};
                     begin_ = 0;
+                } else if (begin_) {
+                    // Walking the entire spare capacity faults in cold pages
+                    // even at constant queue depth. Keep the new terminator in
+                    // the last touched 4 KiB block, or compact before appending.
+                    constexpr size_t block_size = 4096;
+                    const auto& b = bytes_.large;
+                    const size_t tail = reinterpret_cast<uintptr_t>(b.data + b.end) % block_size;
+                    if (size_t(count) > capacity - b.end || size_t(count) >= block_size - tail) {
+                        std::memmove(b.data, data(), used);
+                        begin_ = 0;
+                        bytes_.large.end = used;
+                    }
                 }
+
+                auto& b = bytes_.large;
                 std::memcpy(b.data + b.end, src, count);
                 b.end += count;
                 b.data[b.end] = 0;
@@ -415,11 +430,12 @@ namespace stream {
     {
         *_offset = 0;
         if (recv_curr_cache_.empty()) {
-            if (_buf.size() < mmint_t(min_limit_package_size()))
+            const mmint_t size = _buf.size();
+            if (size < mmint_t(min_limit_package_size()))
             {
                 waiting_.head_matched = false;
                 recv_curr_cache_.append(_buf);
-                *_offset = _buf.size();
+                *_offset = size;
                 if (!recv_wait_timer_.is_start())
                     recv_wait_timer_.start_once(_now);
                 return 0;
@@ -428,11 +444,11 @@ namespace stream {
             if (!head_match_.empty()) {
 
                 mmint_t index = 0;
-                for (; index < _buf.size(); ++index)
+                for (; index < size; ++index)
                 {
                     if (_buf.at(index) == head_match_.at(0))
                     {
-                        if (index + head_match_.size() > _buf.size())
+                        if (index + head_match_.size() > size)
                         {
                             // Bytes before the candidate can never start a frame.
                             dropped_bytes_ += uint64_t(index);
@@ -454,7 +470,7 @@ namespace stream {
                         }
                     }
                 }
-                if (index == _buf.size()) 
+                if (index == size)
                 {
                     dropped_bytes_ += uint64_t(index);
                     *_offset = index;
@@ -472,26 +488,29 @@ namespace stream {
             if (calc_len > max_limit_package_size())
                 return MGEC__PROTO;
 
-            if (_buf.size() < mmint_t(calc_len)) {
+            if (size < mmint_t(calc_len)) {
                 recv_curr_cache_.append(_buf);
-                *_offset = _buf.size();
+                *_offset = size;
                 if (!recv_wait_timer_.is_start())
                     recv_wait_timer_.start_once(_now);
                 return 0;
             }
             
-            err = chksum_succ_cb_(
-                memepp::buffer_view{ _buf.data(), mmint_t(calc_len) }, userdata_);
-            if (err) {
-                *_offset = calc_len;
-                return err;
-            }
-
-            err = recv_cb_(memepp::buffer_view{ _buf.data(), mmint_t(calc_len) }, this, userdata_);
+            // The input is already a borrowed view. Slice only when
+            // there are trailing bytes beyond this frame.
+            const auto deliver = [this](const memepp::buffer_view& frame) {
+                auto status = chksum_succ_cb_(frame, userdata_);
+                if (status)
+                    return status;
+                status = recv_cb_(frame, this, userdata_);
+                if (recv_wait_timer_.is_start())
+                    recv_wait_timer_.cancel();
+                return status;
+            };
             *_offset = calc_len;
-            if (recv_wait_timer_.is_start())
-                recv_wait_timer_.cancel();
-            return err;
+            if (size == mmint_t(calc_len))
+                return deliver(_buf);
+            return deliver({_buf.data(), mmint_t(calc_len)});
         }
         else {
             // Bytes already collected for the current frame live in
@@ -599,11 +618,12 @@ namespace stream {
                 waiting_.head_matched = true;
             }
 
-            const memepp::buffer_view wait{ n_data + consumed, n_size - consumed };
-
-            mgpp::err err;
+            const auto* tail = n_data + consumed;
+            const mmint_t remaining = n_size - consumed;
             size_t calc_len = 0;
-            err = calc_len_cb_(recv_curr_cache_, wait, &calc_len, userdata_);
+            auto err = consumed == 0
+                ? calc_len_cb_(recv_curr_cache_, _buf, &calc_len, userdata_)
+                : calc_len_cb_(recv_curr_cache_, {tail, remaining}, &calc_len, userdata_);
             if (err) {
                 // Length unknown: keep the collected prefix and report how
                 // much of _buf already went into it, so a buffered caller can
@@ -617,18 +637,18 @@ namespace stream {
                 return MGEC__PROTO;
             }
 
-            if (recv_curr_cache_.size() + wait.size() < mmint_t(calc_len)) {
-                if (!wait.empty())
-                    recv_curr_cache_.append(wait);
+            const auto diff = mmint_t(calc_len) - recv_curr_cache_.size();
+            if (diff > remaining) {
+                if (remaining > 0)
+                    recv_curr_cache_.append(tail, remaining);
                 *_offset = n_size;
                 if (!recv_wait_timer_.is_start())
                     recv_wait_timer_.start_once(_now);
                 return 0;
             }
 
-            auto diff = mmint_t(calc_len) - recv_curr_cache_.size();
             if (diff > 0)
-                recv_curr_cache_.append(wait.data(), diff);
+                recv_curr_cache_.append(tail, diff);
 
             err = chksum_succ_cb_(
                 memepp::buffer_view{ recv_curr_cache_.data(), mmint_t(calc_len) }, userdata_);
