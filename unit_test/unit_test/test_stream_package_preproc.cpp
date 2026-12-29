@@ -1600,3 +1600,86 @@ TEST_CASE("package_preproc - fixed-depth appends preserve every frame across rep
     for (size_t i = 0; i < frames; ++i)
         REQUIRE(ctx.received[i] == bytes.substr(i * ctx.forced_len, ctx.forced_len));
 }
+
+TEST_CASE("package_preproc - length callback sees the entire unread range across reuse and growth",
+          "[package_preproc][pending]")
+{
+    struct History {
+        std::string bytes;
+        size_t first = 0;
+        size_t end = 0;
+    } history;
+    static constexpr size_t width = 64;
+    for (size_t i = 0; i < 2048 * width; ++i)
+        history.bytes.push_back(static_cast<char>((i * 17 + i / width) % 251));
+
+    mmbkpp::stream::package_preproc pp(&history);
+    pp.set_calc_len_cb([](const memepp::buffer_view& curr, const memepp::buffer_view& wait,
+                          size_t* len, void* ud) -> mgpp::err {
+        const auto& h = *static_cast<History*>(ud);
+        REQUIRE(wait.empty());
+        REQUIRE(size_t(curr.size()) == h.end - h.first);
+        REQUIRE(std::memcmp(curr.data(), h.bytes.data() + h.first, h.end - h.first) == 0);
+        *len = width;
+        return {};
+    });
+    pp.set_checksum_succ_cb([](const memepp::buffer_view&, void*) -> mgpp::err { return {}; });
+    pp.set_recv_cb([](const memepp::buffer_view& frame, mmbkpp::stream::package_preproc*,
+                      void* ud) -> mgpp::err {
+        auto& h = *static_cast<History*>(ud);
+        REQUIRE(size_t(frame.size()) == width);
+        REQUIRE(std::memcmp(frame.data(), h.bytes.data() + h.first, width) == 0);
+        h.first += width;
+        return {};
+    });
+
+    for (const size_t depth : {255u, 256u, 257u}) {
+        history.first = 0;
+        history.end = (depth + 1) * width;
+        REQUIRE(pp.raw_input(bv(history.bytes.data(), mmint_t(history.end)), k_now).ok());
+        auto append = [&](size_t count) {
+            // A pending frame is delivered before the new bytes are appended.
+            REQUIRE(pp.raw_input(bv(history.bytes.data() + history.end, mmint_t(count)), k_now).ok());
+            history.end += count;
+        };
+        for (size_t i = 0; i < 160; ++i)
+            append(width);
+        append(512 * width);
+        for (size_t i = 0; i < 100; ++i)
+            REQUIRE(pp.poll(k_now).ok());
+        if (depth == 256) {
+            pp.clear_recv_cache();
+        } else {
+            while (history.first < history.end) {
+                const auto previous = history.first;
+                REQUIRE(pp.poll(k_now).ok());
+                REQUIRE(history.first == previous + width);
+            }
+        }
+        REQUIRE(pp.poll(k_now).ok());
+        REQUIRE(pp.dropped_bytes() == 0);
+    }
+}
+
+TEST_CASE("package_preproc - retry of direct input leaves reentrantly queued bytes for poll",
+          "[package_preproc][pending]")
+{
+    TestCtx ctx;
+    ctx.forced_len = 1;
+    auto pp = make_pp(ctx);
+    pp.set_recv_cb([](const memepp::buffer_view& frame, mmbkpp::stream::package_preproc* self,
+                      void* ud) -> mgpp::err {
+        auto status = s_recv(frame, self, ud);
+        if (frame.data()[0] == 'A') {
+            REQUIRE(self->raw_input(bv("BC", 2), k_now).ok());
+            return MGEC__AGAIN;
+        }
+        return status;
+    });
+    REQUIRE(pp.raw_input(bv("A", 1), k_now).ok());
+    const std::vector<std::string> direct{"A", "B"};
+    REQUIRE(ctx.received == direct);
+    REQUIRE(pp.poll(k_now).ok());
+    const std::vector<std::string> drained{"A", "B", "C"};
+    REQUIRE(ctx.received == drained);
+}

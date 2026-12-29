@@ -122,17 +122,17 @@ namespace stream {
 
     private:
 
-        //! Parses one frame out of `_buf`, continuing the prefix already held
+        //! Parses one frame from the range, continuing the prefix already held
         //! in recv_curr_cache_.
         //! `*_offset` on return:
-        //!   ok    - how many leading bytes of `_buf` were consumed;
-        //!   AGAIN - how many leading bytes of `_buf` were consumed into the
+        //!   ok    - how many leading bytes of the range were consumed;
+        //!   AGAIN - how many leading bytes were consumed into the
         //!           prefix or dropped as junk (junk is counted in
-        //!           dropped_bytes_); the rest of `_buf` was not touched;
-        //!   0     - with AGAIN: nothing could be consumed, `_buf` ends in a
+        //!           dropped_bytes_); the rest of the range was not touched;
+        //!   0     - with AGAIN: nothing could be consumed, the range ends in a
         //!           truncated head and the caller has to keep it for later.
         inline mgpp::err raw_input_part(
-            const memepp::buffer_view& _buf, mgu_timestamp_t _now, mmint_t* _offset);
+            const uint8_t* data, mmint_t size, mgu_timestamp_t _now, mmint_t* _offset);
 
         void* userdata_;
         recv_cb_t* recv_cb_;
@@ -142,9 +142,7 @@ namespace stream {
         memepp::buffer head_match_;
         size_t min_limit_package_size_;
         size_t max_limit_package_size_;
-        // Pending bytes must stay contiguous for the callbacks. Keep short
-        // tails inline. Reuse the consumed prefix before an append
-        // would touch a fresh block of otherwise unused capacity.
+        // A length callback can inspect the entire contiguous unread suffix.
         class waiting_bytes
         {
             struct external {
@@ -166,6 +164,20 @@ namespace stream {
             static constexpr size_t inline_tag = (std::numeric_limits<mmint_t>::max)();
             size_t begin_ : std::numeric_limits<mmint_t>::digits;
             bool is_local() const noexcept { return begin_ == inline_tag; }
+
+            static constexpr size_t block_size = 4096;
+
+            // If both ends lie late in their blocks, advance them together
+            // until the first of the two reaches the next block boundary.
+            // If capacity allows, this frees at least half a block for
+            // appends without increasing the number of spanned blocks.
+            static size_t placement(const uint8_t* data, size_t capacity, size_t need) noexcept
+            {
+                const size_t start = reinterpret_cast<uintptr_t>(data) % block_size;
+                const size_t end = (start + need) % block_size;
+                const size_t pad = block_size - (start < end ? start : end);
+                return pad < block_size / 2 && pad <= capacity - need ? pad : 0;
+            }
 
             static int error(int code)
             {
@@ -263,8 +275,9 @@ namespace stream {
                     bytes_.small.size = 0;
                     bytes_.small.data[0] = 0;
                 } else {
+                    // No bytes are observable while empty. Do not touch a
+                    // skipped first block just to write an unused zero.
                     bytes_.large.end = begin_ = 0;
-                    bytes_.large.data[0] = 0;
                 }
             }
 
@@ -312,23 +325,25 @@ namespace stream {
                         ? mmmem_malloc(next + 1) : mmmem_realloc(bytes_.large.data, next + 1));
                     if (!block)
                         return error(MGEC__NOMEM);
+                    const size_t pos = placement(block, next, need);
                     if (local)
-                        std::memcpy(block, bytes_.small.data, used);
-                    else if (begin_)
-                        std::memmove(block, block + begin_, used);
-                    bytes_.large = {block, next, used};
-                    begin_ = 0;
-                } else if (begin_) {
+                        std::memcpy(block + pos, bytes_.small.data, used);
+                    else if (begin_ != pos)
+                        std::memmove(block + pos, block + begin_, used);
+                    bytes_.large = {block, next, pos + used};
+                    begin_ = pos;
+                } else if (!used || begin_) {
                     // Walking the entire spare capacity faults in cold pages
                     // even at constant queue depth. Keep the new terminator in
                     // the last touched 4 KiB block, or compact before appending.
-                    constexpr size_t block_size = 4096;
                     const auto& b = bytes_.large;
                     const size_t tail = reinterpret_cast<uintptr_t>(b.data + b.end) % block_size;
-                    if (size_t(count) > capacity - b.end || size_t(count) >= block_size - tail) {
-                        std::memmove(b.data, data(), used);
-                        begin_ = 0;
-                        bytes_.large.end = used;
+                    if (!used || size_t(count) > capacity - b.end || size_t(count) >= block_size - tail) {
+                        const auto pos = placement(b.data, capacity, need);
+                        if (used && pos != begin_)
+                            std::memmove(b.data + pos, data(), used);
+                        begin_ = pos;
+                        bytes_.large.end = pos + used;
                     }
                 }
 
@@ -357,84 +372,64 @@ namespace stream {
         if (min_limit_package_size_ > max_limit_package_size_)
             return mgpp::err{ MGEC__INVAL, "package_preproc min_limit exceeds max_limit" };
 
-        memepp::buffer_view pending = _buf;   // a view copy, not a data copy
+        // Keep shared storage alive even if a callback resets the caller's
+        // last view. Defer the data accessor until the bytes are needed.
+        const memepp::buffer_view pending = _buf;
+        mmint_t pos = 0;
+        mmint_t size = pending.size();
+        const auto current = [&]() { return pending.data() + pos; };
 
-        // 1) Expose only unread bytes. Keep the original input view alive
-        // across callbacks, even if the caller changes it during delivery.
-        while (!waiting_.empty())
+        // Process the older range first. Only the selected range advances.
+        // A rejected buffered frame is consumed, but a length failure with
+        // no progress keeps the original bytes for the next attempt.
+        // Once direct parsing starts, a reentrant callback may queue
+        // more frames. Those belong to a later poll, even on AGAIN.
+        bool buffered = !waiting_.empty();
+        for (;;)
         {
+            if (!buffered && !size)
+                return 0;
             mmint_t offset = 0;
-            auto err = raw_input_part({waiting_.data(), waiting_.size()}, _now, &offset);
-
-            // Includes discarded junk and rejected frames. A length error
-            // with no progress leaves the same bytes available for retry.
-            if (offset > 0)
-                waiting_.consume(offset);
+            auto err = raw_input_part(buffered ? waiting_.data() : current(),
+                                      buffered ? waiting_.size() : size, _now, &offset);
+            if (buffered) {
+                if (offset > 0)
+                    waiting_.consume(offset);
+            } else if (offset > 0) {
+                pos += offset;
+                size -= offset;
+            }
 
             if (err.ok())
-                return pending.empty() ? 0 : waiting_.append(pending.data(), pending.size());
+                return size ? waiting_.append(current(), size) : 0;
             if (err != mgpp::make_err_cond(MGEC__AGAIN, mgpp::get_genrc_err_cat()))
                 return err;
-            if (offset > 0)
+            if (offset > 0) {
+                buffered = buffered && !waiting_.empty();
                 continue;
+            }
 
-            // Truncated head at the end of the pending data: join once.
-            if (pending.empty())
+            // A truncated head needs more bytes. Join once if the head
+            // was buffered, otherwise keep the tail for the next call.
+            if (!size)
                 return 0;
-            if (auto ec = waiting_.append(pending.data(), pending.size()))
+            if (auto ec = waiting_.append(current(), size))
                 return ec;
-            pending = memepp::buffer_view{};
-        }
-
-        // 2) Nothing pending: parse the caller's buffer in place. Junk between
-        //    frames is skipped by moving the view, so nothing is copied here.
-        const mmint_t total = mmint_t(pending.size());
-        for (mmint_t pos = 0; pos < total; )
-        {
-            const mmint_t remaining = total - pos;
-
-            mmint_t offset = 0;
-            // Reuse a borrowed entry view on the common path. For owned
-            // inputs, preserve the borrowed view seen by the callbacks.
-            auto err = pos == 0 && pending.storage_type() == memepp::buffer_storage_t::view_unsafe
-                ? raw_input_part(pending, _now, &offset)
-                : raw_input_part({pending.data() + pos, remaining}, _now, &offset);
-
-            if (err && err != mgpp::make_err_cond(MGEC__AGAIN, mgpp::get_genrc_err_cat()))
-                return err;
-
-            if (err.ok())
-            {
-                if (offset < remaining)
-                    return waiting_.append(pending.data() + pos + offset, remaining - offset);
+            if (!buffered)
                 return 0;
-            }
-
-            // AGAIN: the leading `offset` bytes of the input were consumed (moved
-            // into the prefix or dropped and counted); skip them and re-parse
-            // the tail without copying.
-            if (offset > 0)
-            {
-                pos += offset;
-                continue;
-            }
-
-            // Truncated head at the tail: keep it for the next call.
-            return waiting_.append(pending.data() + pos, remaining);
+            size = 0;
         }
-        return 0;
     }
 
     inline mgpp::err package_preproc::raw_input_part(
-        const memepp::buffer_view& _buf, mgu_timestamp_t _now, mmint_t* _offset)
+        const uint8_t* data, mmint_t size, mgu_timestamp_t _now, mmint_t* _offset)
     {
         *_offset = 0;
         if (recv_curr_cache_.empty()) {
-            const mmint_t size = _buf.size();
             if (size < mmint_t(min_limit_package_size()))
             {
                 waiting_.head_matched = false;
-                recv_curr_cache_.append(_buf);
+                recv_curr_cache_.append(data, size);
                 *_offset = size;
                 if (!recv_wait_timer_.is_start())
                     recv_wait_timer_.start_once(_now);
@@ -442,36 +437,17 @@ namespace stream {
             }
             
             if (!head_match_.empty()) {
-
+                const auto* head = head_match_.data();
+                const auto length = head_match_.size();
+                memepp::set_errc(0);
                 mmint_t index = 0;
-                for (; index < size; ++index)
-                {
-                    if (_buf.at(index) == head_match_.at(0))
-                    {
-                        if (index + head_match_.size() > size)
-                        {
-                            // Bytes before the candidate can never start a frame.
-                            dropped_bytes_ += uint64_t(index);
-                            *_offset = index;
-                            return MGEC__AGAIN;
-                        }
-                        else
-                        {
-                            if (memcmp(_buf.data() + index, 
-                                head_match_.data(), head_match_.size()) == 0)
-                            {
-                                if (index > 0) {
-                                    dropped_bytes_ += uint64_t(index);
-                                    *_offset = index;
-                                    return MGEC__AGAIN;
-                                }
-                                break;
-                            }
-                        }
-                    }
+                for (; index < size; ++index) {
+                    if (data[index] == head[0] && (length > size - index ||
+                            std::memcmp(data + index, head, length) == 0))
+                        break;
                 }
-                if (index == size)
-                {
+                // A possible truncated head must be retried, not skipped.
+                if (index || length > size) {
                     dropped_bytes_ += uint64_t(index);
                     *_offset = index;
                     return MGEC__AGAIN;
@@ -479,9 +455,9 @@ namespace stream {
                 waiting_.head_matched = true;
             }
             
-            mgpp::err err;
+            const memepp::buffer_view frame_data{data, size};
             size_t calc_len = 0;
-            err = calc_len_cb_(_buf, {}, &calc_len, userdata_);
+            auto err = calc_len_cb_(frame_data, {}, &calc_len, userdata_);
             if (err)
                 return err;
 
@@ -489,7 +465,7 @@ namespace stream {
                 return MGEC__PROTO;
 
             if (size < mmint_t(calc_len)) {
-                recv_curr_cache_.append(_buf);
+                recv_curr_cache_.append(data, size);
                 *_offset = size;
                 if (!recv_wait_timer_.is_start())
                     recv_wait_timer_.start_once(_now);
@@ -509,41 +485,42 @@ namespace stream {
             };
             *_offset = calc_len;
             if (size == mmint_t(calc_len))
-                return deliver(_buf);
-            return deliver({_buf.data(), mmint_t(calc_len)});
+                return deliver(frame_data);
+            return deliver({data, mmint_t(calc_len)});
         }
         else {
             // Bytes already collected for the current frame live in
-            // recv_curr_cache_; _buf carries the newly arrived bytes. Until the
+            // recv_curr_cache_; data carries the newly arrived bytes. Until the
             // head is matched the two are one byte sequence: matching the
             // cached prefix alone leaves a truncated head there forever.
-            // Bytes taken from _buf are reported through *_offset.
-            const auto n_data = _buf.data();
-            const mmint_t n_size = _buf.size();
+            // Bytes taken from data are reported through *_offset.
             mmint_t consumed = 0;
 
             if (!head_match_.empty() && !waiting_.head_matched)
             {
                 const mmint_t p_size = recv_curr_cache_.size();
                 const mmint_t h_size = head_match_.size();
-                const mmint_t total = p_size + n_size;
+                const size_t total = size_t(p_size) + size_t(size);
+                const auto* prefix = recv_curr_cache_.data();
+                const auto* head = head_match_.data();
+                memepp::set_errc(0);
 
-                auto byte_at = [&](mmint_t _i) -> unsigned char
+                auto byte_at = [&](size_t _i) -> unsigned char
                 {
-                    if (_i < p_size)
-                        return static_cast<unsigned char>(recv_curr_cache_.at(_i));
-                    return static_cast<unsigned char>(n_data[_i - p_size]);
+                    if (_i < size_t(p_size))
+                        return prefix[_i];
+                    return data[_i - p_size];
                 };
 
-                mmint_t index = 0;
+                size_t index = 0;
                 bool matched = false;
                 bool truncated = false;
                 for (; index < total; ++index)
                 {
-                    if (byte_at(index) != static_cast<unsigned char>(head_match_.at(0)))
+                    if (byte_at(index) != head[0])
                         continue;
 
-                    if (index + h_size > total)
+                    if (size_t(h_size) > total - index)
                     {
                         truncated = true;
                         break;
@@ -552,7 +529,7 @@ namespace stream {
                     bool equal = true;
                     for (mmint_t k = 0; k < h_size; ++k)
                     {
-                        if (byte_at(index + k) != static_cast<unsigned char>(head_match_.at(k)))
+                        if (byte_at(index + k) != head[k])
                         {
                             equal = false;
                             break;
@@ -569,15 +546,15 @@ namespace stream {
                 {
                     // No position left can start the head: all junk.
                     dropped_bytes_ += uint64_t(p_size);
-                    dropped_bytes_ += uint64_t(n_size);
+                    dropped_bytes_ += uint64_t(size);
                     recv_curr_cache_.clear();
-                    *_offset = n_size;
+                    *_offset = size;
                     return MGEC__AGAIN;
                 }
 
                 // Bytes in front of the accepted (or candidate) head are junk.
-                const mmint_t junk_p = (index < p_size) ? index : p_size;
-                const mmint_t junk_n = (index > p_size) ? (index - p_size) : 0;
+                const mmint_t junk_p = index < size_t(p_size) ? mmint_t(index) : p_size;
+                const mmint_t junk_n = mmint_t(index - junk_p);
                 if (junk_p > 0)
                 {
                     dropped_bytes_ += uint64_t(junk_p);
@@ -594,10 +571,10 @@ namespace stream {
                     // Truncated candidate head: keep the bytes the new chunk
                     // carries together with the prefix so a later call can
                     // finish the match.
-                    const mmint_t take = n_size - consumed;
+                    const mmint_t take = size - consumed;
                     if (take > 0)
                     {
-                        recv_curr_cache_.append(n_data + consumed, take);
+                        recv_curr_cache_.append(data + consumed, take);
                         consumed += take;
                     }
                     *_offset = consumed;
@@ -608,25 +585,23 @@ namespace stream {
 
                 // Append the part of the head still in the new bytes; the
                 // prefix must end up starting with a complete head.
-                const mmint_t have = (index < p_size) ? (p_size - index) : 0;
+                const mmint_t have = p_size - junk_p;
                 const mmint_t need = h_size - have;
                 if (need > 0)
                 {
-                    recv_curr_cache_.append(n_data + consumed, need);
+                    recv_curr_cache_.append(data + consumed, need);
                     consumed += need;
                 }
                 waiting_.head_matched = true;
             }
 
-            const auto* tail = n_data + consumed;
-            const mmint_t remaining = n_size - consumed;
+            const auto* tail = data + consumed;
+            const mmint_t remaining = size - consumed;
             size_t calc_len = 0;
-            auto err = consumed == 0
-                ? calc_len_cb_(recv_curr_cache_, _buf, &calc_len, userdata_)
-                : calc_len_cb_(recv_curr_cache_, {tail, remaining}, &calc_len, userdata_);
+            auto err = calc_len_cb_(recv_curr_cache_, {tail, remaining}, &calc_len, userdata_);
             if (err) {
                 // Length unknown: keep the collected prefix and report how
-                // much of _buf already went into it, so a buffered caller can
+                // much of the input already went into it, so a buffered caller can
                 // drop exactly those bytes; the rest stays for a retry.
                 *_offset = consumed;
                 return err;
@@ -641,7 +616,7 @@ namespace stream {
             if (diff > remaining) {
                 if (remaining > 0)
                     recv_curr_cache_.append(tail, remaining);
-                *_offset = n_size;
+                *_offset = size;
                 if (!recv_wait_timer_.is_start())
                     recv_wait_timer_.start_once(_now);
                 return 0;
