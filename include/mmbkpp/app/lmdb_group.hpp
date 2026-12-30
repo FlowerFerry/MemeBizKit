@@ -12,11 +12,13 @@
 #include <liblmdb/lmdb.h>
 #include <ghc/filesystem.hpp>
 
+#include <limits>
 #include <mutex>
 #include <tuple>
 #include <unordered_map>
 #include <map>
 #include <memory>
+#include <utility>
 
 namespace mmbkpp::app {
     
@@ -54,6 +56,8 @@ namespace mmbkpp::app {
         std::tuple<int, memepp::string> set_values(
             std::unordered_map<memepp::buffer_view, memepp::buffer_view>& _kvs) const;
         
+        //! Results own their bytes after the read transaction. Equal keys
+        //! may share immutable storage. On failure, completed keys stay filled.
         std::tuple<int, memepp::string> get_values(
             const std::vector<memepp::buffer_view>& _keys,
             std::vector<memepp::buffer>& _values) const;
@@ -246,18 +250,29 @@ namespace mmbkpp::app {
         const std::vector<memepp::buffer_view>& _keys,
         std::vector<memepp::buffer>& _values) const
     {
-        // One unique key may occur at several output positions. Map each key
-        // to every position it should fill, and look the key up only once.
-        std::vector< std::unordered_map<memepp::buffer_view, std::vector<int>> >
-            diversion_keys{ size_t(db_count_) };
-
+        if (_keys.size() > size_t((std::numeric_limits<int>::max)()))
+            return { MGEC__2BIG, "key count" };
         _values.resize(_keys.size());
+        if (_keys.empty())
+            return { 0, "" };
 
-        for (auto index = 0; index < _keys.size(); ++index) {
-            auto& key = _keys[index];
-            auto hash = __fnv1a_hash(key);
-            auto db_index = hash % db_count_;
-            diversion_keys[db_index][key].push_back(index);
+        // Link each key's output positions in input order. One index per
+        // slot replaces a growable vector per key. The last link is unused.
+        struct positions { int first = -1, last = -1; };
+        std::vector<std::unordered_map<memepp::buffer_view, positions>>
+            diversion_keys{size_t(db_count_)};
+        auto next = std::make_unique<int[]>(_keys.size());
+        const int count = static_cast<int>(_keys.size());
+        for (int i = 0; i < count; ) {
+            const auto& key = _keys[i];
+            auto& list = diversion_keys[__fnv1a_hash(key) % db_count_][key];
+            do {
+                if (list.first < 0)
+                    list.first = i;
+                else
+                    next[list.last] = i;
+                list.last = i++;
+            } while (i < count && _keys[i] == key);
         }
 
         for (auto index = 0; index < db_count_; ++index) {
@@ -266,17 +281,17 @@ namespace mmbkpp::app {
                 continue;
             }
 
-            int ec = 0;
-            lmdb_env_ptr env = nullptr;
-            std::tie(ec, env) = __get_env(index);
+            auto result = __get_env(index);
+            int ec = std::get<0>(result);
+            const auto& env = std::get<1>(result);
             if (MEGO_SYMBOL__UNLIKELY(ec != 0)) {
-                return std::make_tuple(ec, "get env failed");
+                return { ec, "get env failed" };
             }
 
             ::MDB_txn* txn = nullptr;
             ec = ::mdb_txn_begin(env->native_handle(), nullptr, MDB_RDONLY, &txn);
             if (MEGO_SYMBOL__UNLIKELY(ec != 0)) {
-                return std::make_tuple(ec, "mdb_txn_begin failed");
+                return { ec, "mdb_txn_begin failed" };
             }
             auto txn_cleanup = megopp::util::scope_cleanup__create([&] {
                 ::mdb_txn_abort(txn);
@@ -285,7 +300,7 @@ namespace mmbkpp::app {
             ::MDB_dbi dbi = 0;
             ec = ::mdb_dbi_open(txn, nullptr, 0, &dbi);
             if (MEGO_SYMBOL__UNLIKELY(ec != 0)) {
-                return std::make_tuple(ec, "mdb_dbi_open failed");
+                return { ec, "mdb_dbi_open failed" };
             }
             MEGOPP_UTIL__ON_SCOPE_CLEANUP([&] {
                 ::mdb_dbi_close(env->native_handle(), dbi);
@@ -296,20 +311,33 @@ namespace mmbkpp::app {
                 ::MDB_val val = { 0, nullptr };
                 ec = ::mdb_get(txn, dbi, &key, &val);
                 if (MEGO_SYMBOL__UNLIKELY(ec != 0)) {
-                    return std::make_tuple(ec, "mdb_get failed");
+                    return { ec, "mdb_get failed" };
                 }
 
-                for (int value_index : it.second) {
-                    _values[value_index] = 
-                        memepp::buffer{ 
-                            static_cast<uint8_t*>(val.mv_data), 
-                            static_cast<MemeInteger_t>(val.mv_size) };
-                }
+                // LMDB owns val until the transaction ends. Check the one
+                // owning copy before publishing it to any of this key's slots.
+                memepp::buffer::native_handle_type owned;
+                ec = val.mv_size > size_t((std::numeric_limits<MemeInteger_t>::max)())
+                    ? MGEC__2BIG
+                    : MemeBufferStack_initByBytes(&owned, sizeof(owned),
+                        static_cast<const uint8_t*>(val.mv_data),
+                        static_cast<MemeInteger_t>(val.mv_size));
+                // Keep the diagnostic inline even when the allocation failed.
+                if (MEGO_SYMBOL__UNLIKELY(ec != 0))
+                    return { ec, "copy data" };
+
+                // A buffer copy shares immutable storage. Keep the owner local
+                // while replacing old slots, then move it into the last one.
+                const auto& list = it.second;
+                memepp::buffer value{std::move(owned)};
+                for (int i = list.first; i != list.last; i = next[i])
+                    _values[i] = memepp::buffer{value};
+                _values[list.last] = std::move(value);
             }
 
         }
         
-        return std::make_tuple(0, "");
+        return { 0, "" };
     }
 
     inline std::tuple<int, lmdb_env_ptr> lmdb_group::__get_env(int _index) const

@@ -1496,6 +1496,10 @@ TEST_CASE("lmdb_group - an empty batch creates no environment", "[lmdb_group]")
     auto [ec, msg] = group.set_values(kvs);
     REQUIRE(ec == 0);
 
+    std::vector<memepp::buffer> previous(3);
+    REQUIRE(std::get<0>(group.get_values({}, previous)) == 0);
+    REQUIRE(previous.empty());
+
     // nothing to write means no shard environment is opened or created
     REQUIRE(!fs::exists(dir / "lt.0.db"));
     REQUIRE(!fs::exists(dir / "lt.5.db"));
@@ -1952,4 +1956,89 @@ TEST_CASE("lmdb_group - get_values overwrites reused output slots for duplicate 
     check_group_get_values(group, { ka, kb, ka },
         { "value-A", "value-B", "value-A" },
         { "stale-0", "stale-1", "stale-2" });
+}
+
+TEST_CASE("lmdb_group - duplicate binary values outlive the environment and sibling slots", "[lmdb_group]")
+{
+    auto dir = make_temp_dir("group_dup_lifetime");
+    temp_dir_guard dir_guard{ dir };
+    const auto large_key = key_for_shard(2, "large-");
+    const auto small_key = key_for_shard(7, "small-");
+    REQUIRE(!large_key.empty());
+    REQUIRE(!small_key.empty());
+    std::string payload(64 * 1024, 'x');
+    payload[0] = '\0';
+    payload[32768] = '\0';
+    payload.back() = 'z';
+
+    std::vector<memepp::buffer> values;
+    {
+        mmbkpp::app::lmdb_group group;
+        group.set_dir_path(memepp::string_view{ dir.string().c_str() });
+        put_group_pairs(group, { { large_key, payload }, { small_key, "tiny" } });
+        const auto big = bv_of(large_key);
+        const auto small = bv_of(small_key);
+        auto [ec, msg] = group.get_values({ big, small, big, big, small }, values);
+        REQUIRE(ec == 0);
+        REQUIRE(values.size() == 5);
+        put_group_pairs(group, { { large_key, "replacement" } });
+    }
+
+    require_buffer_text(values[0], payload);
+    values[0] = memepp::buffer{};
+    require_buffer_text(values[3], payload);
+    values[3] = values[1];
+    require_buffer_text(values[3], "tiny");
+    require_buffer_text(values[4], "tiny");
+    require_buffer_text(values[2], payload);
+}
+
+TEST_CASE("lmdb_group - get_values joins separate runs within one shard", "[lmdb_group]")
+{
+    auto dir = make_temp_dir("group_runs");
+    temp_dir_guard dir_guard{ dir };
+    const auto a = key_for_shard(4, "a-");
+    const auto b = key_for_shard(4, "b-");
+    const auto c = key_for_shard(4, "c-");
+    REQUIRE_FALSE(a.empty());
+    REQUIRE_FALSE(b.empty());
+    REQUIRE_FALSE(c.empty());
+    mmbkpp::app::lmdb_group group;
+    group.set_dir_path(memepp::string_view{ dir.string().c_str() });
+    put_group_pairs(group, { { a, "A" }, { b, "" }, { c, "C" } });
+    check_group_get_values(group, { a, a, b, b, a, c, a, a, b },
+        { "A", "A", "", "", "A", "C", "A", "A", "" });
+}
+
+TEST_CASE("lmdb_group - a missing shard key preserves partial results and untouched slots", "[lmdb_group]")
+{
+    auto dir = make_temp_dir("group_dup_partial");
+    temp_dir_guard dir_guard{ dir };
+    const auto first = key_for_shard(0, "first-");
+    const auto missing = key_for_shard(5, "missing-");
+    const auto last = key_for_shard(9, "last-");
+    REQUIRE(!first.empty());
+    REQUIRE(!missing.empty());
+    REQUIRE(!last.empty());
+
+    mmbkpp::app::lmdb_group group;
+    group.set_dir_path(memepp::string_view{ dir.string().c_str() });
+    const std::string payload(4096, 'a');
+    put_group_pairs(group, { { first, payload }, { last, "old" } });
+    std::vector<memepp::buffer> values;
+    const auto tail = bv_of(last);
+    REQUIRE(std::get<0>(group.get_values({ tail, tail, tail, tail, tail }, values)) == 0);
+    put_group_pairs(group, { { last, "new" } });
+
+    // One unique key per shard keeps the result independent of hash table order.
+    auto [ec, msg] = group.get_values(
+        { tail, bv_of(first), bv_of(missing), bv_of(first), bv_of(missing) }, values);
+    REQUIRE(ec == MDB_NOTFOUND);
+    REQUIRE(std::string(msg.c_str()) == "mdb_get failed");
+    REQUIRE(values.size() == 5);
+    require_buffer_text(values[0], "old");
+    require_buffer_text(values[1], payload);
+    require_buffer_text(values[2], "old");
+    require_buffer_text(values[3], payload);
+    require_buffer_text(values[4], "old");
 }
